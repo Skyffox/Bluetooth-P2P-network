@@ -1,67 +1,126 @@
 """
-This file contains the class which is used to connect to the bluetooth network in the area.
+The node that connects to the Bluetooth network in the area and maintains it.
 """
 
+from __future__ import annotations
+
+import json
 import logging
-import pickle
+import select
 import sys
+import time
+from datetime import datetime
+from queue import Queue
+from threading import Lock, Thread
+from typing import Any
 
 import networkx as nx
-import select
-import json
-import time
 
-from queue import Queue
-from typing import List, Dict
-from threading import Thread, Lock
-from datetime import datetime
-
-from src.bluetooth_node.client import Client, BUFFER_SIZE, MAX_INT
+from src.bluetooth_node.client import BUFFER_SIZE, Client
 from src.bluetooth_node.client_list import ClientList
-from src.packets.packets import NetworkTypes, message_encode, message_decode
-from options import *
+from src.options import ALGORITHMS, Args, BroadcastMethod, RoutingMethod, TopologyDetectionMethod
+from src.packets.packets import MAX_SEQUENCE_NUMBER, NetworkTypes, message_decode, message_encode
 
-if len(sys.argv) == 4:
-    sim = True
-    from src.bluetooth_node.rfcomm_sim import BluetoothSocket, RFCOMM, PORT_ANY, BluetoothError, setup_simulation
+SIMULATION = len(sys.argv) == 4
+
+if SIMULATION:
+    from src.bluetooth_node.rfcomm_sim import PORT_ANY, RFCOMM, BluetoothError, BluetoothSocket, setup_simulation
+
     setup_simulation(sys.argv[Args.simulation])
 
-    def advertise_service(*argv, service_id):
-        pass
+    def advertise_service(*args: Any, service_id: str) -> None:  # pylint: disable=unused-argument
+        """Do nothing: simulated nodes know their neighbours from the command line."""
 
-    def find_service(*argv):
-        pass
+    def find_service(*args: Any, **kwargs: Any) -> list[dict]:  # pylint: disable=unused-argument
+        """Find no services: simulated nodes know their neighbours from the command line."""
+        return []
 else:
-    sim = False
-    from bluetooth import BluetoothSocket, RFCOMM, PORT_ANY, BluetoothError, advertise_service, find_service
+    from bluetooth import PORT_ANY, RFCOMM, BluetoothError, BluetoothSocket, advertise_service, find_service
+
+NODES_FILE = "nodes.json"
+# Maximum number of pending connections on the server socket.
+LISTEN_BACKLOG = 1000
+# A node refuses new nodes once it knows this many.
+MAX_NETWORK_SIZE = 10
+
+HEARTBEAT_PERIOD_SECONDS = 3
+HEARTBEAT_TIMEOUT_SECONDS = 9
+SELECT_TIMEOUT_SECONDS = 1
+
+# Error codes in the messages of BluetoothError.
+CONNECTION_RESET = "104"
+HOST_DOWN = "112"
+
+
+def error_code(error: BluetoothError) -> str:
+    """Return the error number from a BluetoothError, whose message looks like "(104, 'Connection reset by peer')"."""
+    return str(error.args[0])[1:4]
+
+
+def encode_topology(graph: nx.Graph) -> bytes:
+    """Serialise a topology graph to JSON bytes.
+
+    JSON is used instead of pickle, because unpickling data received from other nodes can execute arbitrary code.
+
+    Args:
+        graph: The topology.
+
+    Returns:
+        The nodes and edges of the graph as JSON.
+    """
+    return json.dumps({"nodes": list(graph.nodes()), "edges": [list(edge) for edge in graph.edges()]}).encode()
+
+
+def decode_topology(data: bytes) -> nx.Graph:
+    """Rebuild a topology graph from the JSON bytes made by encode_topology.
+
+    Args:
+        data: The serialised topology.
+
+    Returns:
+        The topology graph.
+    """
+    topology = json.loads(data.decode())
+    graph = nx.Graph()
+    graph.add_nodes_from(topology["nodes"])
+    graph.add_edges_from(topology["edges"])
+    return graph
 
 
 class BlueNode:
-    def __init__(self, uuid: str, queue: Queue, mac: str):
-        # Set node status for monitoring
+    """A node of the Bluetooth network: it connects to other nodes, forwards their messages and tracks the topology."""
+
+    def __init__(self, uuid: str, queue: Queue, mac: str) -> None:
+        """Create the node and its server socket.
+
+        Args:
+            uuid: The service uuid that identifies this application.
+            queue: The queue in which received messages are put for the handler.
+            mac: The mac address of the Bluetooth adapter.
+        """
+        # Node status for monitoring.
         self.status = "starting"
 
         self.clients = ClientList()
 
-        self.heartbeat_network = {'11:22:33:44:55:66': datetime.now()}
+        # Last time an EXIST message was received from every node, for the heartbeat algorithm.
+        self.heartbeat_network: dict[str, datetime] = {}
 
-        self.nearby_nodes = []  # type: List[Dict]
-        self.new_nearby_nodes = []  # type: List[Dict]
+        self.nearby_nodes: list[dict] = []
+        self.new_nearby_nodes: list[dict] = []
 
         self.graph = nx.Graph()
         self.graph_lock = Lock()
 
         self.queue = queue
 
-        # Initialize sequence number to identify unique messages. Increments
-        # with each message.
+        # Identifies unique messages; increments with each message sent.
         self.sequence_number = 0
 
-        # Set up server socket for incoming connections.
+        # Server socket for incoming connections.
         self.server_sock = BluetoothSocket(RFCOMM)
         self.server_sock.bind((mac, PORT_ANY))
-        # Maximum queue size of to be processed connections from other nodes.
-        self.server_sock.listen(1000)
+        self.server_sock.listen(LISTEN_BACKLOG)
 
         self.mac = mac
         logging.debug("MAC: %s", self.mac)
@@ -70,119 +129,55 @@ class BlueNode:
 
         if self.broadcast_method == BroadcastMethod.normal:
             self.send_broadcast = self.send_normal_broadcast
-        elif self.broadcast_method == BroadcastMethod.optimized:
+        else:
             self.send_broadcast = self.send_optimized_broadcast
 
-        # logging.info("{} {} {}".format(self.topology_detection_method, self.broadcast_method, self.routing_method))
         # Thread for listening to incoming clients.
-        self.listen_thread = Thread(target=self.listen, name="ListenThread")
-        self.listen_thread.daemon = True
+        self.listen_thread = Thread(target=self.listen, name="ListenThread", daemon=True)
 
         # Thread to check for inactive peers.
-        self.heartbeat_thread = Thread(target=self.heartbeat, name="HeartbeatThread")
-        self.heartbeat_thread.daemon = True
+        self.heartbeat_thread = Thread(target=self.heartbeat, name="HeartbeatThread", daemon=True)
 
         self.uuid = uuid
 
         self.total_received_bytes = 0
         self.total_sent_bytes = 0
 
-        self.received_msg_seq_nums = {}
-        self.write = logging.info
-
         self.connecting = False
 
-    def set_options(self):
-        """
-        Each command line argument indicates that certain algorithms should be used in BlueNode. Accordingly this
-        is written to variables which BlueNode uses to actually use these algorithms.
+    def set_options(self) -> None:
+        """Select the algorithms that the ARG command line argument asks for.
 
-        :return: None
+        Raises:
+            ValueError: If ARG is not one of the documented values.
         """
         arg = int(sys.argv[Args.arg])
+        if arg not in ALGORITHMS:
+            raise ValueError(f"ARG must be one of {sorted(ALGORITHMS)}, got {arg}")
 
-        if arg == 0:
-            self.topology_detection_method = TopologyDetectionMethod.heartbeat
-            self.broadcast_method = BroadcastMethod.normal
-            self.routing_method = RoutingMethod.broadcast
-            logging.info("Heartbeat & Normal broadcasting & Broadcast routing")
-        elif arg == 1:
-            self.topology_detection_method = TopologyDetectionMethod.on_change
-            self.broadcast_method = BroadcastMethod.normal
-            self.routing_method = RoutingMethod.direct
-            logging.info("On_change & Normal broadcasting & Direct routing")
-        elif arg == 2:
-            self.topology_detection_method = TopologyDetectionMethod.on_change
-            self.broadcast_method = BroadcastMethod.optimized
-            self.routing_method = RoutingMethod.direct
-            logging.info("On_change & Optimized broadcasting & Direct routing")
-        elif arg == 3:
-            self.topology_detection_method = TopologyDetectionMethod.on_change
-            self.broadcast_method = BroadcastMethod.optimized
-            self.routing_method = RoutingMethod.broadcast
-            logging.info("On_change & Optimized broadcasting & Broadcast routing")
+        algorithms = ALGORITHMS[arg]
+        self.topology_detection_method = algorithms.topology_detection
+        self.broadcast_method = algorithms.broadcast
+        self.routing_method = algorithms.routing
+        logging.info(algorithms.description)
 
-    def run(self):
-        """
-        1. a. Looks for another node running this application.
-           b. Creates a connection to this other node. As a result a socket object
-              is created. Data can be send trough the connection with this socket.
-           c. Saves {port, name address} of the other node in the connection in
-              the connected_nodes dictionary using the earlier created socket as
-              key.
-        2. Places server connection socket and uuid in SPD server to allow
-           discovery of this application by other devices.
-        3. Starts the listen thread. In this thread requests for connections, by
-           other nodes, waiting at the server socket are asynchronously processed.
+    def run(self) -> None:
+        """Start the node.
 
-           Each request is processed as follows:
-           a. Create a connection. This results in a socket and info about the
-              other node.
-           b. Just like in 1c, the info is saved in the connected_nodes dictionary
-              using the socket as key.
-        4. Simultaneous to the listen thread, the main thread looks continuously
-           at sockets of active connections in the connected_nodes dictionary, to
-           if necessary receive data from any of the connections.
+        1. Puts the nodes in reach (found with a service search, or from the command line in a simulation) in the
+           queue, so the user can choose one to connect to.
+        2. Advertises the server socket and uuid, so other devices can discover this application.
+        3. Starts the listen thread, which accepts the connections of other nodes, and the heartbeat thread if the
+           heartbeat algorithm is used.
+        4. Keeps reading the sockets of all connected nodes and handles the received messages.
         """
         logging.info("Looking for other nodes...")
 
-        # Set standard nearby nodes, which make it easier for testing.
-        if not sim:
-            self.nearby_nodes = [{
-                "host": "E4:B3:18:82:66:7F",
-                "name": "julius",
-                "port": 1
-            }, {
-                "host": "00:09:DD:50:8C:D0",
-                "name": "ruben",
-                "port": 1
-            }, {
-                "host": "94:B8:6D:F9:94:AC",
-                "name": "duncan",
-                "port": 1
-            }, {
-                "host": "D8:FC:93:14:F4:B4",
-                "name": "joey",
-                "port": 1
-            }, {
-                "host": "B8:27:EB:5E:04:16",
-                "name": "rubens_pi",
-                "port": 1
-            }]
-        else:
-            self.nearby_nodes = BluetoothSocket.neighbor_nodes
+        nearby_nodes = BluetoothSocket.neighbor_nodes if SIMULATION else find_service(uuid=self.uuid)
+        self.nearby_nodes = [node for node in nearby_nodes if node.get("host") != self.mac]
+        self.save_nearby_nodes()
 
-        # Remove own MAC-address from list.
-        self.nearby_nodes = [d for d in self.nearby_nodes if d.get('host') != self.mac]
-
-        with open('nodes.json', 'w') as outfile:
-            json.dump(self.nearby_nodes, outfile, sort_keys=True, indent=4)
-
-        # Read all the previously existing connections made.
-        with open('nodes.json', 'r') as file:
-            self.nearby_nodes = json.load(file)
-
-        logging.info("Nodes in reach: {}".format([x["host"] for x in self.nearby_nodes]))
+        logging.info("Nodes in reach: %s", [node["host"] for node in self.nearby_nodes])
 
         self.queue.put((NetworkTypes.NODES_FOUND_RESULT, self.nearby_nodes))
 
@@ -198,45 +193,40 @@ class BlueNode:
         self.status = "idle"
         self.handle_clients()
 
-    def kill(self):
-        """
-        Kill connection to all clients.
-        """
+    def save_nearby_nodes(self) -> None:
+        """Write the nodes in reach to NODES_FILE."""
+        with open(NODES_FILE, "w", encoding="utf-8") as file:
+            json.dump(self.nearby_nodes, file, sort_keys=True, indent=4)
+
+    def kill(self) -> None:
+        """Close the connections to all clients and the server socket."""
         for sock in self.clients.get_client_sockets():
             sock.close()
         self.server_sock.close()
 
-    def listen(self):
-        """
-        Listens to connecting nodes from the area.
-        """
+    def listen(self) -> None:
+        """Accept connections from other nodes forever."""
         while True:
             client_sock, client_info = self.server_sock.accept()
+            client = self.clients.get_client_by_mac(client_info[0])
 
-            # This node was already accepted in the network.
-            if client_info[0] in self.clients.get_client_macs():
-                print("added existing client")
-                self.clients.get_client_by_mac(client_info[0]).socket = client_sock
-            # This is a new node in the network.
+            if client is not None:
+                # This node was already known in the network.
+                logging.debug("Known client %s connected directly", client_info[0])
+                client.socket = client_sock
             else:
                 self.clients.add_client(Client(client_info[0], client_sock))
-            logging.debug("Accepted connection from {}".format(client_info[0]))
+            logging.debug("Accepted connection from %s", client_info[0])
 
-    def heartbeat(self):
+    def heartbeat(self) -> None:
+        """Remove inactive nodes and announce that this node is alive, every HEARTBEAT_PERIOD_SECONDS.
+
+        A node that has not sent an EXIST message for HEARTBEAT_TIMEOUT_SECONDS is regarded as gone.
         """
-        Periodically checks for inactive peers. Each 2 seconds, it will loop
-        through the dictionary of all currently found peers(locally/remotely).
-        When the difference of the timestamp of a peer and the current time
-        exceeds a specific value, it will be regarded as inactive and will be
-        removed from the peer list.
-        """
-        timeout = 9
-        heartbeat_period = 3
         while True:
-
-            time.sleep(heartbeat_period)
+            time.sleep(HEARTBEAT_PERIOD_SECONDS)
             for mac, timestamp in list(self.heartbeat_network.items()):
-                if (datetime.now() - timestamp).total_seconds() > timeout:
+                if (datetime.now() - timestamp).total_seconds() > HEARTBEAT_TIMEOUT_SECONDS:
                     client = self.clients.get_client_by_mac(mac)
                     if client is not None:
                         self.clients.remove_client(client)
@@ -244,342 +234,251 @@ class BlueNode:
                     del self.heartbeat_network[mac]
                     self.queue.put((NetworkTypes.EXIT, mac))
 
-            packet = message_encode(NetworkTypes.EXIST, self.new_sequence_nr(), self.mac, b'')
+            packet = message_encode(NetworkTypes.EXIST, self.new_sequence_nr(), self.mac, b"")
             self.send_broadcast(packet)
 
-    def send(self, sock, data: bytes) -> None:
+    def send(self, sock: BluetoothSocket, data: bytes) -> None:
+        """Send a message to a socket, prefixed with its length so the receiver can split the byte stream.
+
+        Args:
+            sock: The socket to send to.
+            data: The message.
         """
-        Send data to a socket.
-        Splits the data into multiple packets if it is too large to be sent all at once.
+        packet = len(data).to_bytes(2, "big") + data
 
-        :param sock: socket to which you want to send data
-        :param data: the data to be sent
-        """
-        packet = (len(data)).to_bytes(2, 'big') + data
-
-        tot_sent = self.disconnection_handler(sock, sock.send, packet)
-        if tot_sent is None:
-            # Client disconnected
-            return
-
-        while tot_sent < len(packet):
-            n_sent = self.disconnection_handler(sock, sock.send, packet[tot_sent:])
-            if n_sent is None:
-                # Client disconnected
-                return
-
-            tot_sent += n_sent
+        total_sent = 0
+        while total_sent < len(packet):
+            sent = self.disconnection_handler(sock, sock.send, packet[total_sent:])
+            if sent is None:
+                return  # The client disconnected.
+            total_sent += sent
 
         # For monitoring.
-        n_bytes = len(packet)
-        self.total_sent_bytes += n_bytes
-        self.clients.get_client_by_sock(sock).bytes_received += n_bytes
+        self.total_sent_bytes += len(packet)
+        client = self.clients.get_client_by_sock(sock)
+        if client is not None:
+            # The bytes are counted from the point of view of the client.
+            client.bytes_received += len(packet)
 
-    def recv(self, sock) -> List[bytes]:
-        """
-        Receive data from socket.
-        Combines received data into the total bytestream as the sender sent it.
+    def recv(self, sock: BluetoothSocket) -> list[bytes]:
+        """Receive data from a socket and return the messages that are now complete.
 
-        :param sock: socket from which you want to receive data
-        :return: None if message not complete, else message
+        Messages are prefixed with a 2-byte length. A message, and even its length prefix, can arrive in several parts,
+        and one buffer can hold several messages; unprocessed bytes are kept in the client until the rest arrives.
+
+        Args:
+            sock: The socket to receive from.
+
+        Returns:
+            The completed messages, possibly none.
         """
         client = self.clients.get_client_by_sock(sock)
 
         data = self.disconnection_handler(sock, sock.recv, BUFFER_SIZE)
-
         if data is None:
             return []
 
-        # For monitoring.
+        # For monitoring; the bytes are counted from the point of view of the client.
         client.bytes_sent += len(data)
         self.total_received_bytes += len(data)
 
-        handled_data = False
-
+        # client.message holds the received bytes that are not processed yet; client.message_length is -1 while the
+        # length prefix of the next message has not been read.
+        client.message += data
         messages = []
-
-        while not handled_data:
+        while True:
             if client.message_length == -1:
-                # Ready to receive a new message.
-                client.total_message_length = int.from_bytes(data[0:2], 'big')
-                client.message = data[2:]
-                client.message_length = len(data) - 2
-            else:
-                # If all data for a message hasn't been received in the last call of recv, the current received buffer
-                # is appended.
-                client.message += data
-                client.message_length += len(data)
+                if len(client.message) < 2:
+                    return messages  # The length prefix is not complete yet.
+                client.total_message_length = int.from_bytes(client.message[:2], "big")
+                client.message = client.message[2:]
 
-            handled_data = True
+            client.message_length = len(client.message)
+            if client.message_length < client.total_message_length:
+                return messages
 
-            # When the message is fully received
-            if client.message_length >= client.total_message_length:
-                # There could be other messages in the current buffer.
-                msg = client.message[0:client.total_message_length]
-                data = client.message[client.total_message_length:]
-                client.message_length = -1
-                client.message = b''
-                client.total_message_length = BUFFER_SIZE
+            # The message is complete; the rest of the buffer belongs to the next messages.
+            messages.append(client.message[:client.total_message_length])
+            client.message = client.message[client.total_message_length:]
+            client.message_length = -1
+            client.total_message_length = BUFFER_SIZE
 
-                messages.append(msg)
+    def disconnection_handler(self, sock: BluetoothSocket, func: Any, *args: Any) -> Any:
+        """Call a send or receive function of a socket and register a disconnect if the connection was reset.
 
-                # Process the message(s) in the leftover portion.
-                if len(data) > 0:
-                    handled_data = False
+        Args:
+            sock: The socket on which the function is called.
+            func: sock.recv or sock.send.
+            *args: The arguments of func.
 
-        return messages
+        Returns:
+            The return value of func, or None if the client disconnected.
 
-    def disconnection_handler(self, sock, func, *args):
+        Raises:
+            BluetoothError: Any Bluetooth error other than a connection reset.
         """
-        A receive or send should be performed trough this function such that disconnects a registered properly in
-        internal state.
-
-        :param sock: The socket on which a recv or send is performed.
-        :param func: Should be sock.recv or sock.send.
-        :param args: Arguments for func
-        :return: func return value or None in case of a disconnect
-        """
-        result = None
         try:
-            result = func(*args)
-        except BluetoothError as ex:
-            err_val = ex.args[0][1:4]
-            logging.debug("BluetoothError %s thrown." % err_val)
+            return func(*args)
+        except BluetoothError as error:
+            logging.debug("BluetoothError %s thrown.", error_code(error))
+            if error_code(error) != CONNECTION_RESET:
+                raise
 
-            if err_val == "104":
-                client = self.clients.get_client_by_sock(sock)
-                logging.info("Client {} has disconnected.".format(client))
-                self.clients.remove_client(client)
-                self.queue.put((NetworkTypes.EXIT, client.mac))
+        client = self.clients.get_client_by_sock(sock)
+        if client is None:
+            return None  # The disconnect was already registered.
 
-                if self.topology_detection_method == TopologyDetectionMethod.on_change:
-                    with self.graph_lock:
-                        self.graph.remove_node(client.mac)
+        logging.info("Client %s has disconnected.", client.mac)
+        self.clients.remove_client(client)
+        self.queue.put((NetworkTypes.EXIT, client.mac))
 
-                    logging.debug("Topology: {}".format(self.graph.edges()))
+        if self.topology_detection_method == TopologyDetectionMethod.on_change:
+            with self.graph_lock:
+                if self.graph.has_node(client.mac):
+                    self.graph.remove_node(client.mac)
+            logging.debug("Topology: %s", self.graph.edges())
 
-                self.send_packet(NetworkTypes.NODE_DISCONNECTED, data=client.mac.encode())
-            else:
-                # Raise the error again.
-                raise BluetoothError(ex)
-        return result
+        self.send_packet(NetworkTypes.NODE_DISCONNECTED, data=client.mac.encode())
+        return None
 
-    def find_nodes(self):
-        """
-        Looks for other nodes nearby running this application and if possible
-        connects to one random node. Puts the results in the data queue to be
-        read in GUI for selecting the node to establish connection. None if
-        no other nodes running this application have been found. A tuple of
-        socket and {port, name, address} if there is node. The socket is the
-        access point of this node to the connection. The dictionary contains
-        info of the other node.
-
-        :return: (socket, {port, name, address}) :
-        """
+    def find_nodes(self) -> None:
+        """Look for nearby nodes running this application and put all nodes in reach in the queue for the GUI."""
         logging.info("Finding nearby nodes.")
-        # Find other nodes with specific uuid.
         self.new_nearby_nodes = find_service(uuid=self.uuid)
 
-        if len(self.new_nearby_nodes) == 0:
+        if not self.new_nearby_nodes:
             logging.info("No nodes in area.")
         else:
             logging.info("Nodes found, you may go to chat")
 
-            # Compare the hosts that have been found with previously recorded hosts.
-            nodes = [[item for key, item in node.items() if key == "host"] for node in self.nearby_nodes]
-            new_nodes = [[item for key, item in node.items() if key == "host"] for node in self.new_nearby_nodes]
-
-            # Check if hosts already exist and flat out the list.
-            new_hosts = [host for host in new_nodes if host not in nodes]
-            flat_hosts = [item for sublist in new_hosts for item in sublist]
-
-            new_nodes = []
-
-            # Search for all new connections.
-            for node in self.new_nearby_nodes:
-                for key, item in node.items():
-                    if key == "host" and item in flat_hosts:
-                        new_nodes.append(node)
-
-            # Add new nodes
-            self.nearby_nodes += new_nodes
-
-            # Send new connections to the json file.
-            with open('nodes.json', 'w') as outfile:
-                json.dump(self.nearby_nodes, outfile, sort_keys=True, indent=4)
+            known_hosts = {node.get("host") for node in self.nearby_nodes}
+            self.nearby_nodes += [node for node in self.new_nearby_nodes if node.get("host") not in known_hosts]
+            self.save_nearby_nodes()
 
         self.queue.put((NetworkTypes.NODES_FOUND_RESULT, self.nearby_nodes))
 
-    def connect_node(self, list_index):
-        """
-        Connects to a given node in nearby found node based on the list index.
+    def connect_node(self, list_index: int) -> None:
+        """Connect to a node in reach and ask to join its network.
 
-        :param list_index: The index of nearby nodes list where we want to connect
+        Args:
+            list_index: The index of the node in the list of nodes in reach.
         """
         node = self.nearby_nodes[list_index]
-
         host = node["host"]
         port = node["port"]
 
-        # Create the client socket.
         sock = BluetoothSocket(RFCOMM)
         sock.connect((host, port))
 
-        if host not in self.clients.get_client_macs():
+        client = self.clients.get_client_by_mac(host)
+        if client is None:
             self.clients.add_client(Client(host, sock))
         else:
-            self.clients.get_client_by_mac(host).socket = sock
+            client.socket = sock
 
         if self.broadcast_method == BroadcastMethod.optimized:
             with self.graph_lock:
                 self.graph.add_edge(self.mac, host)
             self.connecting = True
-        # Handshake protocol.
-        logging.info("Sending a connection request to {} at {}".format(host, port))
+
+        logging.info("Sending a connection request to %s at %s", host, port)
         self.send_login_request(sock)
-        logging.info("Sending connection request done....")
+        logging.info("Sending connection request done.")
 
-    def latch_node(self, latch_mac, port):
-        """
-        Latches to a node with the given mac address.
+    def latch_node(self, latch_mac: str, port: int) -> None:
+        """Connect directly to a node that is already known in the network.
 
-        :param latch_mac: The mac address of the target latch node.
-        :param port: The port of the socket.
+        Args:
+            latch_mac: The mac address of the node.
+            port: The port of the node.
         """
-        logging.info("Latching to {}".format(latch_mac))
+        logging.info("Latching to %s", latch_mac)
         client = self.clients.get_client_by_mac(latch_mac)
-        # Can not latch when this node is unknown in the current network.
         if client is None:
-            return
+            return  # Can not latch to a node that is unknown in the network.
 
-        # Create the client socket.
         sock = BluetoothSocket(RFCOMM)
 
         try:
             sock.connect((latch_mac, port))
-            client.socket = sock
-            if self.topology_detection_method == TopologyDetectionMethod.on_change:
-                with self.graph_lock:
-                    self.graph.add_edge(self.mac, latch_mac)
-                self.share_topology(NetworkTypes.TOP_UPDATE)
-            logging.debug("Successfully latched\nDirectly connected nodes: {}".format([x.mac for x in self.clients.get_connected_clients()]))
-        except BluetoothError as ex:
-            err_val = ex.args[0][1:4]
-
-            if err_val == "112":
+        except BluetoothError as error:
+            if error_code(error) == HOST_DOWN:
                 logging.info("Latch failed as host is not in reach")
+            return
 
-    def send_login_request(self, sock):
-        """
-        Sends a LOGIN request message to the entry node.
+        client.socket = sock
+        if self.topology_detection_method == TopologyDetectionMethod.on_change:
+            with self.graph_lock:
+                self.graph.add_edge(self.mac, latch_mac)
+            self.share_topology(NetworkTypes.TOP_UPDATE)
+        logging.debug("Successfully latched. Directly connected nodes: %s", [x.mac for x in self.clients.get_connected_clients()])
 
-        :param sock: The socket of the sender.
+    def send_login_request(self, sock: BluetoothSocket) -> None:
+        """Ask the node behind a socket to join its network.
+
+        Args:
+            sock: The socket of the entry node.
         """
-        packet = message_encode(NetworkTypes.NETWORK_JOIN_REQUEST, self.new_sequence_nr(), self.mac, b'')
+        packet = message_encode(NetworkTypes.NETWORK_JOIN_REQUEST, self.new_sequence_nr(), self.mac, b"")
         self.send(sock, packet)
 
-    def receive_login_response(self, sock) -> bool:
+    def send_normal_broadcast(self, packet: bytes, sender_sock: BluetoothSocket | None = None) -> None:
+        """Send a packet to all directly connected nodes, except the node it came from.
+
+        Args:
+            packet: The packet to send.
+            sender_sock: The socket the packet was received from, if any.
         """
-        Receives a LOGIN response message from the entry node. Sync with the
-        network if the response message was a list of mac addresses of the entry
-        node.
-
-        :param sock: The socket of the sender.
-        :return: bool: Whether the join response valid was accepted.
-        """
-        logging.debug("Receiving packet from entry node")
-        packets = self.recv(sock)
-
-        for packet in packets:
-            msg_type, sender_mac, dest_mac, msg_sequence, _, message = message_decode(packet)
-            logging.debug("Decoded packet: msg_type:[%s], sender_mac:[%s], msg_sequence:[%d], msg: [%s]" %
-                          (msg_type, sender_mac, msg_sequence, message))
-            if msg_type != NetworkTypes.NETWORK_JOIN_RESPONSE or message is None:
-                self.clients.remove_client(self.clients.get_client_by_mac(sender_mac))
-                return False
-
-            mac_nodes_list = pickle.loads(message)
-            for mac_node in mac_nodes_list:
-                if mac_node.mac not in self.clients.get_client_macs():
-                    self.clients.add_client(mac_node)
-
-            return True
-
-    def send_normal_broadcast(self, packet, sender_sock: BluetoothSocket = None):
-        """
-        Broadcasts a packet to its connected nodes. When a sender sock
-        is given, it will not broadcast the message back to its sender.
-
-        :param packet: The packet to be send
-        :param sender_sock: The sock of the sender
-        """
-        if sender_sock:
-            for sock in self.clients.get_client_sockets():
-                if sock == sender_sock:
-                    continue
-                self.send(sock, packet)
-        else:
-            for sock in self.clients.get_client_sockets():
+        for sock in self.clients.get_client_sockets():
+            if sock != sender_sock:
                 self.send(sock, packet)
 
-    def find_mpr_nodes(self):
+    def find_mpr_nodes(self) -> list[str]:
+        """Find the multipoint relay (MPR) nodes: a subset of the neighbours that reaches all 2-hop neighbours.
+
+        First every neighbour that is the only route to some 2-hop neighbour is selected. Then, until all 2-hop
+        neighbours are covered, the neighbour that reaches the most uncovered 2-hop neighbours is added.
+
+        Returns:
+            The mac addresses of the MPR nodes.
         """
-        Finds MPR nodes of this node according to it's local topology. This is a subset of this nodes neighborhood
-        which can reach all the 2-hop neighbors.
+        hop2_neighbours = {node for node, distance in nx.single_source_shortest_path_length(self.graph, self.mac, cutoff=2).items()
+                           if distance == 2}
+        neighbourhood = set(self.graph.neighbors(self.mac))
+        uncovered = set(hop2_neighbours)
+        mpr_nodes: list[str] = []
 
-        :return: MPR nodes of this node.
-        """
-        hop2neighborhood = [x[0] for x in nx.single_source_shortest_path_length(self.graph, self.mac, cutoff=2).items()
-                            if x[1] == 2]
-        isolated_nodes = list(filter(lambda x: self.graph.degree(x[0]) == 1, hop2neighborhood))
-        non_isolated_nodes = list(set(hop2neighborhood) - set(isolated_nodes))
-        neighborhood = list(self.graph.neighbors(self.mac))
-        mpr_nodes = []
+        # 2-hop neighbours that are reachable through only one neighbour make that neighbour an MPR node.
+        for node in hop2_neighbours:
+            relays = neighbourhood & set(self.graph.neighbors(node))
+            if len(relays) == 1:
+                relay = relays.pop()
+                if relay not in mpr_nodes:
+                    mpr_nodes.append(relay)
+                    uncovered -= set(self.graph.neighbors(relay))
 
-        # All 2-hop neighbors which are only reachable by one neighbor are set as MPR nodes.
-        while isolated_nodes:
-            current_node = isolated_nodes.pop(0)
-            mpr_node = next(self.graph.neighbors(current_node))
-            mpr_node_neighborhood = list(self.graph.neighbors(mpr_node))
-            non_isolated_nodes = list(set(non_isolated_nodes) - set(mpr_node_neighborhood))
-            isolated_nodes = list(set(isolated_nodes) - set(mpr_node_neighborhood))
-            mpr_nodes.append(mpr_node)
-
-        possible_mpr_nodes = list(set(neighborhood) - set(mpr_nodes))
-
-        # Until all 2-hop neighbors have been reached by MPR nodes leftover neighbors are selected as MPR nodes
-        # iteratively. In each iteration a neighbor is chosen as MPR node when it relatively reaches the most
-        # 2-hop neighbors.
-        while non_isolated_nodes:
-            mpr_node = None
-            max_reachability = 0
-
-            for possible_mpr_node in possible_mpr_nodes:
-                hop2_reachability = len(set(self.graph.neighbors(possible_mpr_node)) & set(non_isolated_nodes))
-
-                if hop2_reachability > max_reachability:
-                    mpr_node = possible_mpr_node
-                    max_reachability = hop2_reachability
-
-            mpr_nodes.append(mpr_node)
-            non_isolated_nodes = list(set(non_isolated_nodes) - set(self.graph.neighbors(mpr_node)))
-            possible_mpr_nodes.remove(mpr_node)
+        candidates = neighbourhood - set(mpr_nodes)
+        while uncovered:
+            relay = max(candidates, key=lambda candidate: len(set(self.graph.neighbors(candidate)) & uncovered))
+            mpr_nodes.append(relay)
+            uncovered -= set(self.graph.neighbors(relay))
+            candidates.remove(relay)
 
         return mpr_nodes
 
-    def send_optimized_broadcast(self, packet, sender_sock: BluetoothSocket = ""):
-        """
-        Sends a broadcast using MPR nodes. It selects MPR nodes and subsequently sets the forward field to 1
-        for these nodes. For all non-MPR nodes this field is set to 0. When this node is still in the process of
-        connecting normal broadcasting is used. This is because the topology isn't updated and nodes might
-        be set as non-MPR nodes while they should be causing not the entire network to receive the broadcast.
+    def send_optimized_broadcast(self, packet: bytes, sender_sock: BluetoothSocket | None = None) -> None:
+        """Send a broadcast that only the MPR nodes forward.
 
-        :param packet: The packet to be send
-        :param sender_sock: The sock of the sender which should be ignored.
-        :return: None
+        MPR nodes receive the packet with the forward field set to 1, the other neighbours with the field set to 0.
+        While this node is still connecting, its topology is incomplete and some nodes could wrongly be treated as
+        non-MPR nodes, so a normal broadcast is used instead.
+
+        Args:
+            packet: The packet to send.
+            sender_sock: The socket the packet was received from, if any.
         """
-        msg_type, send_mac, dest_mac, mess_seq, forward, mes_bytes = message_decode(packet)
-        logging.info("Optimized processing of broadcast of type: {}".format(msg_type))
+        msg_type, sender_mac, dest_mac, msg_sequence, forward, message = message_decode(packet)
+        logging.info("Optimized processing of broadcast of type: %s", msg_type)
 
         if self.connecting:
             logging.info("Still connecting so sending normal broadcast to only neighbor.")
@@ -591,42 +490,38 @@ class BlueNode:
             return
 
         logging.info("Forwarding.")
-
-        forward_packet = packet
-        noforward_packet = message_encode(msg_type, mess_seq, send_mac, mes_bytes, dest_mac, forward=0)
+        noforward_packet = message_encode(msg_type, msg_sequence, sender_mac, message, dest_mac, forward=0)
 
         with self.graph_lock:
             mpr_nodes = self.find_mpr_nodes()
 
-        neighborhood = [x.mac for x in self.clients.get_connected_clients()]
-        noforward_nodes = list(set(neighborhood) - set(mpr_nodes))
-        logging.info("MPR_NODES: {} NO_FORWARD_NODES:{}".format(mpr_nodes, noforward_nodes))
-        for mpr_node in mpr_nodes:
-            if mpr_node == send_mac and sender_sock == "":
-                continue
-            self.send(self.clients.get_client_by_mac(mpr_node).socket, forward_packet)
+        neighbourhood = [client.mac for client in self.clients.get_connected_clients()]
+        noforward_nodes = [mac for mac in neighbourhood if mac not in mpr_nodes]
+        logging.info("MPR_NODES: %s NO_FORWARD_NODES: %s", mpr_nodes, noforward_nodes)
 
-        for noforward_node in noforward_nodes:
-            if noforward_node == send_mac and sender_sock == "":
-                continue
-            self.send(self.clients.get_client_by_mac(noforward_node).socket, noforward_packet)
+        for macs, node_packet in ((mpr_nodes, packet), (noforward_nodes, noforward_packet)):
+            for mac in macs:
+                client = self.clients.get_client_by_mac(mac)
+                # The originator and the node the packet came from already have it.
+                if client is None or client.socket is None or mac == sender_mac.upper() or client.socket == sender_sock:
+                    continue
+                self.send(client.socket, node_packet)
 
-    def send_broadcast_message(self, data):
-        """
-        Broadcasts input data to all connected nodes.
-        Only to be used for the handler to broadcast a message over the network.
+    def send_broadcast_message(self, data: bytes) -> None:
+        """Broadcast a chat message to the network; used by the handler.
 
-        :param data: input data to be sent
+        Args:
+            data: The chat message.
         """
         packet = message_encode(NetworkTypes.BROADCAST_MESSAGE, self.new_sequence_nr(), self.mac, data)
         self.send_broadcast(packet)
 
-    def send_direct(self, dest_mac, data):
-        """
-        Sends a direct message to the destination mac.
+    def send_direct(self, dest_mac: str, data: bytes) -> None:
+        """Send a chat message to one node, directly if it is connected and routed otherwise.
 
-        :param dest_mac: Mac address of the receiver.
-        :param data: Message to be broadcast.
+        Args:
+            dest_mac: The mac address of the receiver.
+            data: The chat message.
         """
         packet = message_encode(NetworkTypes.DIRECT_MESSAGE, self.new_sequence_nr(), self.mac, data, dest_mac=dest_mac)
 
@@ -638,213 +533,193 @@ class BlueNode:
         if self.route_direct(self.mac, dest_mac, packet) is False:
             logging.debug("No route")
 
-    def route_direct(self, sender_address: str, dest_address: str, packet: bytes, sender_sock=None):
-        """
-        Directs a packet with a given routing algorithm.
+    def route_direct(self, sender_address: str, dest_address: str, packet: bytes, sender_sock: BluetoothSocket | None = None) -> bool | None:
+        """Route a direct message with the selected routing algorithm.
 
-        :param sender_sock: The socket of the sending client
-        :param sender_address: Sender bluetooth address
-        :param dest_address: Destination bluetooth address
-        :param packet: The packet of the message
-        :return: False if this thread is origin of direct message and no route is possible, None otherwise.
+        Args:
+            sender_address: The mac address of the sender.
+            dest_address: The mac address of the destination.
+            packet: The packet of the message.
+            sender_sock: The socket the packet was received from, if any.
+
+        Returns:
+            False if this node sent the message and there is no route, None otherwise.
         """
         if self.routing_method == RoutingMethod.broadcast:
             logging.info("Broadcasting direct message...")
             self.send_broadcast(packet, sender_sock)
-        elif self.routing_method == RoutingMethod.direct:
-            logging.info("Routing packet from {} to {}".format(sender_address, dest_address))
-            with self.graph_lock:
-                if nx.has_path(self.graph, self.mac, dest_address):
-                    next_hop_mac = nx.shortest_path(self.graph, self.mac, dest_address)[1]
-                    logging.info("Next hop: {}".format(next_hop_mac))
-                    self.send(self.clients.get_client_by_mac(next_hop_mac).socket, packet)
-                else:
-                    logging.info("No route is possible, returning a no route packet.")
-                    if sender_address == self.mac:
-                        return False
-                    packet = message_encode(NetworkTypes.NO_ROUTE, self.new_sequence_nr(), self.mac, b'',
-                                            dest_mac=sender_address)
-                    next_hop_mac = nx.shortest_path(self.graph, self.mac, sender_address)[0]
-                    self.send(self.clients.get_client_by_mac(next_hop_mac).socket, packet)
+            return None
 
-    def exit_network(self):
-        """
-        Exit the current network.
-        """
-        pass
+        logging.info("Routing packet from %s to %s", sender_address, dest_address)
+        # Only look the route up under the lock: a send can register a disconnect, which takes the lock itself.
+        next_hop_mac = self.next_hop(dest_address)
+        if next_hop_mac is not None:
+            logging.info("Next hop: %s", next_hop_mac)
+            self.send(self.clients.get_client_by_mac(next_hop_mac).socket, packet)
+            return None
 
-    def handle_join_response(self, sender_sock, sender_mac, data):
-        """
-        Handles a message as a join response network type. Severs the connection
-        if the request was denied(empty data) or syncs own network nodes with
-        the data if the request was accepted.
+        logging.info("No route is possible, returning a no route packet.")
+        if sender_address == self.mac:
+            return False
 
-        :param sender_mac: The mac of the sender
-        :param data: The data of the message(empty or list of mac addresses)
-        :return:
-        """
-        client = self.clients.get_client_by_mac(sender_mac)
-        logging.info("Received login request response.".format(client.mac))
+        next_hop_mac = self.next_hop(sender_address)
+        if next_hop_mac is None:
+            logging.info("No route back to the sender either.")
+            return None
+        no_route_packet = message_encode(NetworkTypes.NO_ROUTE, self.new_sequence_nr(), self.mac, b"", dest_mac=sender_address)
+        self.send(self.clients.get_client_by_mac(next_hop_mac).socket, no_route_packet)
+        return None
 
-        if data is None:
-            logging.info("Removing client data as no data was sent.")
-            self.clients.remove_client(self.clients.get_client_by_mac(sender_mac))
+    def next_hop(self, dest_address: str) -> str | None:
+        """Return the neighbour on a shortest path to a node.
+
+        Args:
+            dest_address: The mac address of the node.
+
+        Returns:
+            The mac address of the neighbour, or None if the node is unreachable.
+        """
+        with self.graph_lock:
+            if not (self.graph.has_node(self.mac) and self.graph.has_node(dest_address)) or not nx.has_path(self.graph, self.mac, dest_address):
+                return None
+            # The first node on the path is this node itself; the next hop is the second.
+            return nx.shortest_path(self.graph, self.mac, dest_address)[1]
+
+    def handle_join_response(self, sender_sock: BluetoothSocket, sender_mac: str, data: bytes) -> None:
+        """Handle the answer to a join request.
+
+        An empty payload means the request was denied and the connection is dropped. Otherwise the payload lists the
+        mac addresses of the network, which are added to the known nodes.
+
+        Args:
+            sender_sock: The socket of the entry node.
+            sender_mac: The mac address of the entry node.
+            data: The payload: empty, or a JSON list of mac addresses.
+        """
+        logging.info("Received login request response from %s.", sender_mac)
+
+        if not data:
+            logging.info("Join request denied, removing client data.")
+            client = self.clients.get_client_by_mac(sender_mac)
+            if client is not None:
+                self.clients.remove_client(client)
             return
 
-        mac_nodes_list = pickle.loads(data)
-        logging.info("Received JOIN RESPONSE with mac_nodes_list: {}".format(mac_nodes_list))
-        for mac_node in mac_nodes_list:
-            if mac_node.mac not in self.clients.get_client_macs():
-                self.clients.add_client(mac_node)
+        network_macs = json.loads(data.decode())
+        logging.info("Received JOIN RESPONSE with network: %s", network_macs)
+        for mac in network_macs:
+            self.clients.add_client(Client(mac, None))
         self.clients.add_client(Client(sender_mac, sender_sock))
         self.queue.put((NetworkTypes.JOIN_INFO, ("BlueNode", sender_mac)))
 
-    def handle_join_request(self, sender_mac):
-        """
-        Handles a message as a join request message. Accepts or denies a join
-        request based on the total network size. Sends empty message with the
-        packet if the request has been denied or a list of mac address of the
-        network if it has been accepted. Also broadcast a join info message to
-        the rest of the network if the node has been accepted.
+    def handle_join_request(self, sender_mac: str) -> None:
+        """Accept or deny a node that wants to join the network.
 
-        :param sender_mac: The mac of the sender
+        A denied node gets an empty response. An accepted node gets the mac addresses of the network, and the rest of
+        the network is told about the new node.
+
+        Args:
+            sender_mac: The mac address of the joining node.
         """
         client = self.clients.get_client_by_mac(sender_mac)
 
-        # The client may not join the network if it is full.
-        if self.clients.get_client_amount() >= 10:
-            self.clients.remove_client(client)
-            packet = message_encode(
-                NetworkTypes.NETWORK_JOIN_RESPONSE,
-                self.new_sequence_nr(),
-                self.mac,
-                b'')
+        if self.clients.get_client_amount() >= MAX_NETWORK_SIZE:
+            packet = message_encode(NetworkTypes.NETWORK_JOIN_RESPONSE, self.new_sequence_nr(), self.mac, b"")
             logging.debug("Sending join denied packet to [%s]", sender_mac)
-            self.send(client.sock, packet)
-        # The client may join this network.
-        else:
-            # Remove socket information and the sender mac client information.
-            mac_data_list = [
-                Client(client.mac, None) for
-                client in self.clients.get_clients()
-                if client.mac != sender_mac.upper()
-            ]
-
-            if self.topology_detection_method == TopologyDetectionMethod.on_change:
-                with self.graph_lock:
-                    self.graph.add_edge(self.mac, sender_mac)
-            print([a.mac for a in mac_data_list])
-
-            # Tell the node he may join the network.
-            packet = message_encode(
-                NetworkTypes.NETWORK_JOIN_RESPONSE,
-                self.new_sequence_nr(),
-                self.mac,
-                pickle.dumps(mac_data_list)
-            )
-            logging.debug("Sending JOIN_RESPONSE (allowed) to {}".format(sender_mac))
+            # Send before removing the client: send() looks the client up for its statistics.
             self.send(client.socket, packet)
-            logging.debug("Done")
+            self.clients.remove_client(client)
+            return
 
-            # if self.topology_detection_method == TopologyDetectionMethod.heartbeat:
-            # Announce new node in the network.
-            logging.info("Sending ANNOUNCE_NODE for newly connected node: {}".format(client.mac))
-            packet = message_encode(
-                NetworkTypes.ANNOUNCE_NODE,
-                self.new_sequence_nr(),
-                self.mac,
-                client.mac.encode()
-            )
+        network_macs = [known.mac for known in self.clients.get_clients() if known.mac != sender_mac.upper()]
 
-            self.send_broadcast(packet)
+        if self.topology_detection_method == TopologyDetectionMethod.on_change:
+            with self.graph_lock:
+                self.graph.add_edge(self.mac, sender_mac)
+        logging.debug("Network for joining node: %s", network_macs)
 
-            if self.topology_detection_method == TopologyDetectionMethod.on_change:
-                logging.debug("Sending topology to joining node.")
-                self.share_topology(NetworkTypes.SEND_TOP_TO_JOINING_NODE, client.socket)
-                logging.debug("Done")
-                # Send topology to joining node
+        packet = message_encode(NetworkTypes.NETWORK_JOIN_RESPONSE, self.new_sequence_nr(), self.mac, json.dumps(network_macs).encode())
+        logging.debug("Sending JOIN_RESPONSE (allowed) to %s", sender_mac)
+        self.send(client.socket, packet)
 
-            logging.debug("A new client joined this node.\nConnected clients: {}\nTopology: {}".format([x.mac for x in self.clients.get_connected_clients()], self.graph.edges()))
+        logging.info("Sending ANNOUNCE_NODE for newly connected node: %s", client.mac)
+        packet = message_encode(NetworkTypes.ANNOUNCE_NODE, self.new_sequence_nr(), self.mac, client.mac.encode())
+        self.send_broadcast(packet)
 
-    def handle_announce_node(self, sender_sock, packet, data):
+        if self.topology_detection_method == TopologyDetectionMethod.on_change:
+            logging.debug("Sending topology to joining node.")
+            self.share_topology(NetworkTypes.SEND_TOP_TO_JOINING_NODE, client.socket)
+
+        logging.debug("A new client joined this node. Connected clients: %s Topology: %s",
+                      [x.mac for x in self.clients.get_connected_clients()], self.graph.edges())
+
+    def handle_announce_node(self, sender_sock: BluetoothSocket, packet: bytes, data: bytes) -> None:
+        """Register a node that joined the network elsewhere and pass the announcement on.
+
+        Args:
+            sender_sock: The socket the announcement came from.
+            packet: The announcement packet.
+            data: The mac address of the new node.
         """
-        Handles a message as an announce node network type. Tries to latch
-        to the newly joined node if it's possible. Also broadcast the announcement
-        message further to the other connected nodes.
-
-        :param sender_sock: The socket of the sender
-        :param packet: The packet of the message
-        :param data: The data of the packet(mac address of the new node)
-        """
-        mac_addr = data.decode()
-        logging.info("ANNOUNCE_NODE for {}\nClients in network: {}".format(mac_addr, self.clients.get_client_macs()))
-        if mac_addr not in self.clients.get_client_macs() and mac_addr != self.mac:
+        mac_address = data.decode()
+        logging.info("ANNOUNCE_NODE for %s. Clients in network: %s", mac_address, self.clients.get_client_macs())
+        if mac_address not in self.clients.get_client_macs() and mac_address != self.mac:
             logging.info("Added node")
-            self.clients.add_client(Client(mac_addr, None))
+            self.clients.add_client(Client(mac_address, None))
 
-        # Try to connect to this node if you don't have enough connections yet.
-        # if len(self.clients.get_client_sockets()) < 10:
-        #     self.latch_node(mac_addr, 1)
-        logging.info("Sending ANNOUNCE_NODE to {}".format([x.getsockname() for x in self.clients.get_client_sockets() if x != sender_sock.getsockname()]))
+        logging.info("Sending ANNOUNCE_NODE to %s", [sock.getsockname() for sock in self.clients.get_client_sockets() if sock != sender_sock])
         self.send_broadcast(packet, sender_sock)
 
-    def handle_broadcast(self, msg_type, sender_sock, packet, sender_mac, message):
-        """
-        Handles a message as a broadcast message. Broadcasts the message to all
-        other connected nodes except for the sender of the broadcast message.
-        Also puts the message in the data queue.
+    def handle_broadcast(self, sender_sock: BluetoothSocket, packet: bytes, sender_mac: str, message: bytes) -> None:
+        """Pass a broadcast message on and give it to the handler.
 
-        :param msg_type: Type of the broadcast message
-        :param sender_sock: The socket of the sender
-        :param packet: The packet of the message
-        :param sender_mac: The mac of the sender
-        :param message: The message of the packet
+        Args:
+            sender_sock: The socket the message came from.
+            packet: The packet of the message.
+            sender_mac: The mac address of the sender.
+            message: The chat message.
         """
-        logging.info("Received broadcast message from [%s]" % sender_mac)
+        logging.info("Received broadcast message from [%s]", sender_mac)
         self.send_broadcast(packet, sender_sock)
         self.queue.put((NetworkTypes.BROADCAST_MESSAGE, (sender_mac, message)))
 
-    def handle_direct(self, sender_sock, packet, sender_mac, dest_mac, message):
-        """
-        Handles a message as a direct message. Puts the message of the packet
-        in the queue if the destination of the mac address is the current mac
-        address. If not, it will direct the packet further to its destination.
+    def handle_direct(self, sender_sock: BluetoothSocket, packet: bytes, sender_mac: str, dest_mac: str, message: bytes) -> None:
+        """Give a direct message to the handler if it is for this node, and route it on otherwise.
 
-        :param sender_sock: The socket of the sending client
-        :param packet: The packet of the message
-        :param sender_mac: The mac of the sender
-        :param dest_mac: The mac of the destination
-        :param message: The message of the packet
+        Args:
+            sender_sock: The socket the message came from.
+            packet: The packet of the message.
+            sender_mac: The mac address of the sender.
+            dest_mac: The mac address of the destination.
+            message: The chat message.
         """
         if dest_mac == self.mac:
-            self.queue.put((NetworkTypes.DIRECT_MESSAGE, (sender_mac, message)))
             logging.info("Message for myself")
+            self.queue.put((NetworkTypes.DIRECT_MESSAGE, (sender_mac, message)))
         else:
             logging.info("Routing")
             self.route_direct(sender_mac, dest_mac, packet, sender_sock)
 
-    def handle_exist(self, sender_sock, packet, sender_mac):
-        """
-        Handles a message as an exist message. Updates the heartbeat network
-        dictionary with a new or existing dict object with it's timestamp. Also
-        broadcast the message further.
+    def handle_exist(self, sender_sock: BluetoothSocket, packet: bytes, sender_mac: str) -> None:
+        """Record that a node is alive and pass its heartbeat on.
 
-        :param sender_sock: The socket of the sender
-        :param packet: The packet of the message
-        :param sender_mac: The mac of the sender
+        Args:
+            sender_sock: The socket the heartbeat came from.
+            packet: The heartbeat packet.
+            sender_mac: The mac address of the node.
         """
         self.heartbeat_network[sender_mac] = datetime.now()
         self.send_broadcast(packet, sender_sock)
 
-    def handle_message(self, sock, packet):
-        """
-        Handles a message differently according to its message type.
+    def handle_message(self, sock: BluetoothSocket, packet: bytes) -> None:
+        """Handle a received packet according to its message type.
 
-        :param sock: The socket with the packet
-        :param packet: The packet of the message
+        Args:
+            sock: The socket the packet came from.
+            packet: The packet.
         """
         msg_type, sender_mac, dest_mac, msg_sequence, _, data = message_decode(packet)
-        logging.info("Received msg with type: {}".format(msg_type))
+        logging.info("Received msg with type: %s", msg_type)
         sender_mac = sender_mac.upper()
         dest_mac = dest_mac.upper()
 
@@ -852,9 +727,8 @@ class BlueNode:
             return
 
         client = self.clients.get_client_by_mac(sender_mac)
-
         if client is None:
-            logging.debug("Message received from unknown sender [%s]" % sender_mac)
+            logging.debug("Message received from unknown sender [%s]", sender_mac)
             return
 
         if msg_type != NetworkTypes.NETWORK_JOIN_RESPONSE and not client.check_valid_message_id(msg_sequence):
@@ -863,112 +737,102 @@ class BlueNode:
         if msg_type == NetworkTypes.NETWORK_JOIN_RESPONSE:
             self.handle_join_response(sock, sender_mac, data)
 
-        if msg_type == NetworkTypes.NETWORK_JOIN_REQUEST:
+        elif msg_type == NetworkTypes.NETWORK_JOIN_REQUEST:
             self.handle_join_request(sender_mac)
 
-        if msg_type == NetworkTypes.ANNOUNCE_NODE:
+        elif msg_type == NetworkTypes.ANNOUNCE_NODE:
             self.handle_announce_node(sock, packet, data)
 
-        if msg_type == NetworkTypes.BROADCAST_MESSAGE:
-            self.handle_broadcast(msg_type, sock, packet, sender_mac, data)
+        elif msg_type == NetworkTypes.BROADCAST_MESSAGE:
+            self.handle_broadcast(sock, packet, sender_mac, data)
 
-        if msg_type == NetworkTypes.DIRECT_MESSAGE:
-            logging.debug("Received direct message from {}".format(sender_mac))
+        elif msg_type == NetworkTypes.DIRECT_MESSAGE:
+            logging.debug("Received direct message from %s", sender_mac)
             self.handle_direct(sock, packet, sender_mac, dest_mac, data)
 
-        if msg_type == NetworkTypes.EXIST:
+        elif msg_type == NetworkTypes.EXIST:
             self.handle_exist(sock, packet, sender_mac)
 
-        if msg_type == NetworkTypes.SEND_TOP_TO_JOINING_NODE:
+        elif msg_type == NetworkTypes.SEND_TOP_TO_JOINING_NODE:
             logging.info("Sending topology to joining node...")
-            self.handle_topology_change(pickle.loads(data))
+            self.handle_topology_change(decode_topology(data))
             self.share_topology(NetworkTypes.SEND_TOP_TO_JOINED_NODE, client.socket)
 
-        if msg_type == NetworkTypes.SEND_TOP_TO_JOINED_NODE:
+        elif msg_type == NetworkTypes.SEND_TOP_TO_JOINED_NODE:
             logging.info("Received topology from joined node, share TOP_UPDATE")
-            self.handle_topology_change(pickle.loads(data))
+            self.handle_topology_change(decode_topology(data))
             self.connecting = False
             self.share_topology(NetworkTypes.TOP_UPDATE)
 
-        if msg_type == NetworkTypes.TOP_UPDATE:
-            self.handle_topology_change(pickle.loads(data))
+        elif msg_type == NetworkTypes.TOP_UPDATE:
+            self.handle_topology_change(decode_topology(data))
             self.send_broadcast(packet, client.socket)
 
-        if msg_type == NetworkTypes.NODE_DISCONNECTED:
+        elif msg_type == NetworkTypes.NODE_DISCONNECTED:
+            disconnected_mac = data.decode()
             with self.graph_lock:
-                if self.graph.has_node(data.decode()):
-                    self.graph.remove_node(data.decode())
-                    self.clients.remove_client(self.clients.get_client_by_mac(data.decode()))
-            logging.debug("Topology: {}".format(self.graph.edges()))
+                if self.graph.has_node(disconnected_mac):
+                    self.graph.remove_node(disconnected_mac)
+                    disconnected = self.clients.get_client_by_mac(disconnected_mac)
+                    if disconnected is not None:
+                        self.clients.remove_client(disconnected)
+            logging.debug("Topology: %s", self.graph.edges())
             self.send_broadcast(packet, client.socket)
 
-        if msg_type == NetworkTypes.NO_ROUTE:
+        elif msg_type == NetworkTypes.NO_ROUTE:
             logging.debug("Earlier sent direct message couldn't reach destination.")
 
-    def handle_clients(self):
+    def handle_clients(self) -> None:
+        """Read the sockets of all connected nodes forever and handle the received messages."""
         logging.info("Waiting for incoming data...")
         while True:
-            to_be_read, _, _ = select.select(self.clients.get_client_sockets(), [], [], 1)
+            to_be_read, _, _ = select.select(self.clients.get_client_sockets(), [], [], SELECT_TIMEOUT_SECONDS)
             for sock in to_be_read:
                 self.status = "processing"
-
-                packets = self.recv(sock)
-
-                for packet in packets:
+                for packet in self.recv(sock):
                     self.handle_message(sock, packet)
 
             self.status = "idle"
 
-    def handle_topology_change(self, topology: nx.Graph):
-        """
-        Merges the received topology with the local topology. Furthermore updates the list of clients.
+    def handle_topology_change(self, topology: nx.Graph) -> None:
+        """Merge a received topology into the local topology and register all its nodes as clients.
 
-        :param topology: The topology to be merged with the local topology.
-        :return: None
+        Args:
+            topology: The received topology.
         """
         with self.graph_lock:
             self.graph = nx.compose(self.graph, topology)
             for node in self.graph.nodes():
                 self.clients.add_client(Client(node, None))
-        logging.debug("Topology: {}".format(self.graph.edges()))
-        logging.debug("Directly connected nodes: {}".format([x.mac for x in self.clients.get_connected_clients()]))
+        logging.debug("Topology: %s", self.graph.edges())
+        logging.debug("Directly connected nodes: %s", [x.mac for x in self.clients.get_connected_clients()])
 
-    def share_topology(self, network_type: NetworkTypes, sock: BluetoothSocket=None):
-        """
-        Broadcasts or directly sends the local Networkx toplogy with a certain network type.
-        :param network_type: Network type of the packet containing the local topology.
-        :param sock: If defined the single destination of the packet containing the topology.
-        :return: None
+    def share_topology(self, network_type: NetworkTypes, sock: BluetoothSocket | None = None) -> None:
+        """Send the local topology to one socket, or broadcast it.
+
+        Args:
+            network_type: The type of the packet.
+            sock: The single destination, or None to broadcast.
         """
         with self.graph_lock:
-            packet = message_encode(
-                network_type,
-                self.new_sequence_nr(),
-                self.mac,
-                pickle.dumps(self.graph)
-            )
+            packet = message_encode(network_type, self.new_sequence_nr(), self.mac, encode_topology(self.graph))
 
         if sock is None:
             self.send_broadcast(packet)
         else:
             self.send(sock, packet)
 
-    def send_packet(self, network_type: NetworkTypes, sock: BluetoothSocket=None, data: bytes=b'', skip_sock: BluetoothSocket=""):
-        """
-        Sends a packet. When sock is empty this is broadcasted else it's sent only to this socket.
+    def send_packet(self, network_type: NetworkTypes, sock: BluetoothSocket | None = None, data: bytes = b"",
+                    skip_sock: BluetoothSocket | None = None) -> None:
+        """Send a packet to one socket, or broadcast it.
 
-        :param network_type: The type of the packet.
-        :param sock: If defined the single destination of this packet.
-        :param data: If defined the data to be sent else empty byte array.
-        :param skip_sock: If sock is not defined this can indicate the socket to be skipped in broadcasting.
-        :return: None
+        Args:
+            network_type: The type of the packet.
+            sock: The single destination, or None to broadcast.
+            data: The payload.
+            skip_sock: When broadcasting, a socket that should not receive the packet.
         """
-        packet = message_encode(
-            network_type,
-            self.new_sequence_nr(),
-            self.mac,
-            data
-        )
+        packet = message_encode(network_type, self.new_sequence_nr(), self.mac, data)
 
         if sock is None:
             self.send_broadcast(packet, skip_sock)
@@ -976,13 +840,6 @@ class BlueNode:
             self.send(sock, packet)
 
     def new_sequence_nr(self) -> int:
-        """
-        Increments the sequence number for validating packets.
-
-        :return: int: message sequence number
-        """
-        if self.sequence_number == MAX_INT:
-            self.sequence_number = 0
-        else:
-            self.sequence_number += 1
+        """Return the next sequence number, wrapping around at the largest number the header can hold."""
+        self.sequence_number = 0 if self.sequence_number >= MAX_SEQUENCE_NUMBER else self.sequence_number + 1
         return self.sequence_number

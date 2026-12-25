@@ -62,6 +62,6 @@ choice=""
 read choice
 while [[ ! $choice =~ ^[0-$(($amount_devices-1))]$ ]]; do
     echo "Input not in range 0 up to and including $(($amount_devices - 1)). Please try again."
-    read number
+    read choice
 done
 save $choice ${targets[@]}

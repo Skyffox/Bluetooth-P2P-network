@@ -1,70 +1,79 @@
-from socket import socket
-from typing import List, Optional
+"""
+The collection of all nodes in the network that this node knows of.
+"""
+
+from __future__ import annotations
+
+from typing import Any
 
 from src.bluetooth_node.client import Client
 
 
 class ClientList:
-    def __init__(self):
-        self._clients = []
+    """All known nodes, both directly connected ones and ones reachable through other nodes."""
+
+    def __init__(self) -> None:
+        """Create an empty client list."""
+        self._clients: list[Client] = []
 
     def add_client(self, client: Client) -> None:
+        """Add a client unless a client with the same mac address is already known.
+
+        Args:
+            client: The client to add.
+        """
         client.mac = client.mac.upper()
 
-        if self.get_client_by_mac(client.mac.upper()) is None:
+        if self.get_client_by_mac(client.mac) is None:
             self._clients.append(client)
 
     def remove_client(self, client: Client) -> None:
+        """Remove a client from the list.
+
+        Args:
+            client: The client to remove.
+        """
         self._clients.remove(client)
 
-    def get_connected_clients(self) -> List[Client]:
-        """
-        :return: The list of all directly connected clients.
-        """
-        result = []
-        for client in self._clients:
-            if client.socket is not None:
-                result.append(client)
-        return result
+    def get_connected_clients(self) -> list[Client]:
+        """Return all directly connected clients."""
+        return [client for client in self._clients if client.socket is not None]
 
-    def get_clients(self) -> List[Client]:
-        """
-        :return: The list of all clients.
-        """
+    def get_clients(self) -> list[Client]:
+        """Return all clients."""
         return self._clients
 
-    def get_client_by_mac(self, mac: str) -> Optional[Client]:
-        """
-        Returns the client object with the given mac address
+    def get_client_by_mac(self, mac: str) -> Client | None:
+        """Return the client with the given mac address.
 
-        :param mac: The mac address for which you want to client object
-        :returns: The paired client object or None
-        """
-        return next(filter(lambda client: client.mac == mac.upper(), self._clients), None)
+        Args:
+            mac: The mac address of the client.
 
-    def get_client_by_sock(self, sock: socket) -> Optional[Client]:
+        Returns:
+            The client, or None if it is unknown.
         """
-        Returns the client object with the given mac address
+        mac = mac.upper()
+        return next((client for client in self._clients if client.mac == mac), None)
 
-        :param sock: The socket for which you want to client object
-        :returns: The paired client object or None
-        """
-        return next(filter(lambda client: client.socket == sock, self._clients), None)
+    def get_client_by_sock(self, sock: Any) -> Client | None:
+        """Return the client that is connected through the given socket.
 
-    def get_client_macs(self) -> List[str]:
+        Args:
+            sock: The socket of the client.
+
+        Returns:
+            The client, or None if no client uses this socket.
         """
-        :return: A list of all mac addresses in the network
-        """
+        return next((client for client in self._clients if client.socket == sock), None)
+
+    def get_client_macs(self) -> list[str]:
+        """Return the mac addresses of all clients."""
         return [client.mac for client in self._clients]
 
-    def get_client_sockets(self) -> List[socket]:
-        """
-        :return: A list of all connected sockets
-        """
+    def get_client_sockets(self) -> list[Any]:
+        """Return the sockets of all directly connected clients."""
         return [client.socket for client in self._clients if client.socket is not None]
 
     def get_client_amount(self) -> int:
-        """
-        :return: How many clients are in this list
-        """
+        """Return the number of clients."""
         return len(self._clients)

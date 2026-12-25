@@ -1,431 +1,437 @@
-# Taken from https://github.com/npanov/simple-qt5-graph-editor
-import os
-import sys
+"""
+Graph editor to design a network topology and start a simulated chat node for every vertex.
+
+Adapted from https://github.com/npanov/simple-qt5-graph-editor.
+
+Usage (from the repository root): python src/simulator/graph_gui.py MON ARG
+"""
+
+from __future__ import annotations
+
 import math
 import operator
-import psutil
-from PyQt5.QtWidgets import QWidget, QApplication, QMainWindow, QAction, qApp, QSizePolicy, QSlider
-from PyQt5.QtCore import Qt, QPoint
-from PyQt5.QtGui import QPainter
-from PyQt5.QtGui import QIcon
-import subprocess
+import os
+import sys
+from typing import Any
 
-from VertexEdge import Vertex, Edge
+import psutil
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtGui import QIcon, QPainter
+from PyQt5.QtWidgets import QAction, QApplication, QMainWindow, QSizePolicy, QSlider, QWidget, qApp
+
+from vertex_edge import Edge, Vertex
+
+# This script runs from its own directory, so make the repository root importable for the shared options.
+sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from src.options import USAGE  # pylint: disable=wrong-import-position
+
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resources")
+# The port of a vertex is its number plus this offset.
+BASE_PORT = 49129
+SIMULATION_COMMAND = "make run-simulation"
+UNREACHABLE = 999999999
 
 
 class MainWindow(QMainWindow):
-    MODE_VERTEX = 'V'
-    MODE_VERTEX_DEL = 'D'
-    MODE_EDGE = 'E'
-    MODE_FIND = 'P'
+    """The editor window with a toolbar to edit the graph and to start and stop the simulated nodes."""
 
-    MSG_MODE_VERTEX = 'Vertex insert and move mode'
-    MSG_MODE_VERTEX_DEL = 'Vertex delete mode'
-    MSG_MODE_EDGE = 'Edge insert mode'
-    MSG_MODE_FIND = 'Path find mode'
+    MODE_VERTEX = "V"
+    MODE_VERTEX_DEL = "D"
+    MODE_EDGE = "E"
+    MODE_FIND = "P"
 
-    def __init__(self):
+    MSG_MODE_VERTEX = "Vertex insert and move mode"
+    MSG_MODE_VERTEX_DEL = "Vertex delete mode"
+    MSG_MODE_EDGE = "Edge insert mode"
+    MSG_MODE_FIND = "Path find mode"
+
+    def __init__(self) -> None:
+        """Create and show the window."""
         super().__init__()
+        self.init_ui()
 
-        self.initUI()
+    def _action(self, icon: str, text: str, handler: Any, shortcut: str | None = None) -> QAction:
+        """Create a toolbar action.
 
-    def initUI(self):
+        Args:
+            icon: The file name of the icon.
+            text: The text of the action.
+            handler: The function that is called when the action is triggered.
+            shortcut: The keyboard shortcut, if any.
 
+        Returns:
+            The action.
+        """
+        action = QAction(QIcon(os.path.join(ICON_DIR, icon)), text, self)
+        if shortcut:
+            action.setShortcut(shortcut)
+        action.triggered.connect(handler)
+        return action
+
+    def init_ui(self) -> None:
+        """Build the canvas, the toolbar and the status bar."""
         self.mode = self.MODE_VERTEX
 
         self.setGeometry(300, 300, 500, 500)
-        self.setWindowTitle('Simple graph')
+        self.setWindowTitle("Simple graph")
 
         self.canvas = Canvas()
         self.setCentralWidget(self.canvas)
-        path = os.path.dirname(os.path.abspath(__file__))
-        exitAction = QAction(QIcon(os.path.join(path, 'exit24.png')), 'Exit', self)
-        exitAction.setShortcut('Ctrl+Q')
-        exitAction.triggered.connect(self.onshutdown)
 
-        insertVertexAction = QAction(QIcon(os.path.join(path, 'vertex.png')), 'Vertex', self)
-        insertVertexAction.setShortcut('Ctrl+V')
-        insertVertexAction.triggered.connect(self.vertexMode)
+        exit_action = self._action("exit24.png", "Exit", self.onshutdown, "Ctrl+Q")
+        insert_vertex_action = self._action("vertex.png", "Vertex", self.vertex_mode, "Ctrl+V")
+        add_edge_action = self._action("edge.png", "Edge", self.edge_mode, "Ctrl+E")
+        start_nodes_action = self._action("start.png", "Start", self.start_nodes)
+        delete_vertex_action = self._action("delete.png", "Delete", self.delete_mode, "Ctrl+D")
+        stop_action = self._action("stop.png", "Stop", self.kill_processes, "Ctrl+S")
+        find_path_action = self._action("find.png", "Path", self.find_mode, "Ctrl+P")
 
-        addEdgeAction = QAction(QIcon(os.path.join(path, 'edge.png')), 'Edge', self)
-        addEdgeAction.setShortcut('Ctrl+E')
-        addEdgeAction.triggered.connect(self.edgeMode)
-
-        startNodesAction = QAction(QIcon(os.path.join(path, 'start.png')), 'Start', self)
-        startNodesAction.triggered.connect(self.start_nodes)
-
-        deleteVertexAction = QAction(QIcon(os.path.join(path, 'delete.png')), 'Delete', self)
-        deleteVertexAction.setShortcut('Ctrl+D')
-        deleteVertexAction.triggered.connect(self.deleteMode)
-
-        stopAction = QAction(QIcon(os.path.join(path, 'stop.png')), 'Delete', self)
-        stopAction.setShortcut('Ctrl+S')
-        stopAction.triggered.connect(self.kill_processes)
-
-        findPathAction = QAction(QIcon(os.path.join(path, 'find.png')), 'Path', self)
-        findPathAction.setShortcut('Ctrl+P')
-        findPathAction.triggered.connect(self.findMode)
-
-        self.statusBar()
         self.statusBar().showMessage(self.MSG_MODE_VERTEX)
 
-        self.toolbar = self.addToolBar('Simple graph')
+        self.toolbar = self.addToolBar("Simple graph")
+        self.toolbar.addAction(insert_vertex_action)
+        self.toolbar.addAction(add_edge_action)
+        self.toolbar.addAction(delete_vertex_action)
+        self.toolbar.addAction(find_path_action)
 
-        self.toolbar.addAction(insertVertexAction)
-        self.toolbar.addAction(addEdgeAction)
-        self.toolbar.addAction(deleteVertexAction)
-        self.toolbar.addAction(findPathAction)
+        slider = QSlider(Qt.Horizontal)
+        slider.valueChanged.connect(self.vertex_resize)
+        slider.setMinimum(1)
+        slider.setMaximum(15)
 
-        sld = QSlider(Qt.Horizontal)
-        sld.valueChanged.connect(self.vertexResize)
-        sld.setMinimum(1)
-        sld.setMaximum(15)
-
-        self.toolbar.addWidget(sld)
-        self.toolbar.addAction(startNodesAction)
-        self.toolbar.addAction(stopAction)
+        self.toolbar.addWidget(slider)
+        self.toolbar.addAction(start_nodes_action)
+        self.toolbar.addAction(stop_action)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.toolbar.addWidget(spacer)
-        self.toolbar.addAction(exitAction)
+        self.toolbar.addAction(exit_action)
 
         self.show()
 
-    def kill_processes(self):
-        for proc in psutil.process_iter():
-            # print(proc.cmdline())
-            if "make run-simulation" in " ".join(proc.cmdline()):
-                proc = proc.children()[0].children()[0]
-                print("PID to be terminated: {}".format(proc.pid))
-                proc.terminate()
+    def kill_processes(self) -> None:
+        """Stop all simulated nodes that were started with SIMULATION_COMMAND."""
+        for process in psutil.process_iter():
+            try:
+                if SIMULATION_COMMAND in " ".join(process.cmdline()):
+                    # The make process starts a shell, which starts the Python process of the node.
+                    node_process = process.children()[0].children()[0]
+                    print(f"PID to be terminated: {node_process.pid}")
+                    node_process.terminate()
+            except (psutil.Error, IndexError):
+                continue  # The process ended, is not accessible, or has not started its node yet.
 
-    def onshutdown(self):
+    def onshutdown(self) -> None:
+        """Stop all simulated nodes and close the editor."""
         self.kill_processes()
         qApp.quit()
 
-    def start_nodes(self):
-        edges = [elem for sublist in list(self.canvas.edges.values()) for elem in sublist]
-        print("EDGES: {}".format(edges))
-        print("VERTICES: {}".format(self.canvas.vertices))
+    def start_nodes(self) -> None:
+        """Start a simulated node in its own terminal for every vertex, with the vertices it shares an edge with as neighbours."""
+        edges = [edge for vertex_edges in self.canvas.edges.values() for edge in vertex_edges]
 
         for vertex in self.canvas.vertices:
-            args = []
-            args.append(vertex.adress + "-" + vertex.name + "-" + str(vertex.port + 49129))
+            devices = [f"{vertex.adress}-{vertex.name}-{vertex.port + BASE_PORT}"]
             for edge in edges:
-                if vertex == edge.v1:
-                    v = edge.v2
-                elif vertex == edge.v2:
-                    v = edge.v1
-                if vertex == edge.v1 or vertex == edge.v2:
-                    args.append("{}-{}-{}".format(v.adress, v.name, v.port + 49129))
+                if vertex is edge.v1 or vertex is edge.v2:
+                    neighbour = edge.v2 if vertex is edge.v1 else edge.v1
+                    devices.append(f"{neighbour.adress}-{neighbour.name}-{neighbour.port + BASE_PORT}")
 
-            print('gnome-terminal --command="make run-simulation MON={} ARG={} SIM={}"'.format(sys.argv[1], sys.argv[2], "+".join(args)))
-            os.system('gnome-terminal --command="make run-simulation MON={} ARG={} SIM={}"'.format(sys.argv[1], sys.argv[2], "+".join(args)))
+            command = f'gnome-terminal --command="{SIMULATION_COMMAND} MON={sys.argv[1]} ARG={sys.argv[2]} SIM={"+".join(devices)}"'
+            print(command)
+            os.system(command)
 
-    def vertexResize(self, value):
+    def vertex_resize(self, value: int) -> None:
+        """Change the size of the vertices.
+
+        Args:
+            value: The new radius.
+        """
         self.canvas.point_radius = value
         self.canvas.update()
 
-    def vertexMode(self):
-        self.canvas.mode = self.MODE_VERTEX
-        self.selected_vertex_idx = None
-        self.draggin_idx = []
-        self.statusBar().showMessage(self.MSG_MODE_VERTEX)
+    def _set_mode(self, mode: str, message: str) -> None:
+        """Switch the canvas to another editing mode and show it in the status bar.
 
-    def deleteMode(self):
-        self.canvas.mode = self.MODE_VERTEX_DEL
-        self.selected_vertex_idx = None
-        self.draggin_idx = []
-        self.statusBar().showMessage(self.MSG_MODE_VERTEX_DEL)
+        Args:
+            mode: The new mode.
+            message: The description of the mode.
+        """
+        self.canvas.mode = mode
+        self.canvas.selected_vertex_idx = None
+        self.canvas.draggin_idx = []
+        self.statusBar().showMessage(message)
 
-    def edgeMode(self):
-        self.canvas.mode = self.MODE_EDGE
-        self.selected_vertex_idx = None
-        self.draggin_idx = []
-        self.statusBar().showMessage(self.MSG_MODE_EDGE)
+    def vertex_mode(self) -> None:
+        """Switch to inserting and moving vertices."""
+        self._set_mode(self.MODE_VERTEX, self.MSG_MODE_VERTEX)
 
-    def findMode(self):
-        self.canvas.mode = self.MODE_FIND
-        self.selected_vertex_idx = None
-        self.draggin_idx = []
-        self.statusBar().showMessage(self.MSG_MODE_FIND)
+    def delete_mode(self) -> None:
+        """Switch to deleting vertices."""
+        self._set_mode(self.MODE_VERTEX_DEL, self.MSG_MODE_VERTEX_DEL)
+
+    def edge_mode(self) -> None:
+        """Switch to inserting edges."""
+        self._set_mode(self.MODE_EDGE, self.MSG_MODE_EDGE)
+
+    def find_mode(self) -> None:
+        """Switch to finding shortest paths."""
+        self._set_mode(self.MODE_FIND, self.MSG_MODE_FIND)
 
 
 class Canvas(QWidget):
+    """The drawing area that holds the graph and handles the mouse."""
+
     point_radius = 3
     DELTA = 3
 
-    def __init__(self, parent=None):
+    def __init__(self, parent: QWidget | None = None) -> None:  # pylint: disable=unused-argument
+        """Create an empty canvas."""
         super().__init__()
 
         self.setGeometry(0, 0, 400, 400)
-        self.vertices = []
-        self.edges = {}
-        self.draggin_idx = []
-        self.selected_vertex_idx = None
+        self.vertices: list[Vertex] = []
+        # The edges per vertex, keyed by id(vertex).
+        self.edges: dict[int, list[Edge]] = {}
+        # Indices of the vertices being dragged; the last one follows the mouse.
+        self.draggin_idx: list[int] = []
+        self.selected_vertex_idx: int | None = None
         self.mode = MainWindow.MODE_VERTEX
-        self.cotrolPressed = False
+        self.control_pressed = False
 
-    def paintEvent(self, e):
-        qp = QPainter()
-        qp.begin(self)
-        self.drawGraph(qp)
-        qp.end()
+    def paintEvent(self, event: Any) -> None:  # pylint: disable=invalid-name,unused-argument
+        """Draw the graph (Qt event handler)."""
+        painter = QPainter()
+        painter.begin(self)
+        self.draw_graph(painter)
+        painter.end()
 
-    def drawGraph(self, qp):
-        qp.setPen(Qt.black)
-        qp.setBrush(Qt.black)
+    def draw_graph(self, painter: QPainter) -> None:
+        """Draw the vertices, with the selected one red and the dragged ones blue, and the edges.
 
-        for i, vertex in enumerate(self.vertices):
+        Args:
+            painter: The painter of the canvas.
+        """
+        painter.setPen(Qt.black)
+        painter.setBrush(Qt.black)
 
-            qpoint = QPoint(vertex.x, vertex.y)
+        for index, vertex in enumerate(self.vertices):
+            if index == self.selected_vertex_idx:
+                painter.setBrush(Qt.red)
+            elif index in self.draggin_idx:
+                painter.setBrush(Qt.blue)
 
-            if i == self.selected_vertex_idx: 
-                qp.setBrush(Qt.red)
-            elif i in self.draggin_idx:
-                qp.setBrush(Qt.blue)
+            painter.drawEllipse(QPoint(int(vertex.x), int(vertex.y)), self.point_radius * 2, self.point_radius * 2)
+            painter.setBrush(Qt.black)
 
-            qp.drawEllipse(qpoint, self.point_radius * 2, self.point_radius * 2)
-
-            qp.setBrush(Qt.black)
-
-        for _, edges in self.edges.items():
+        for edges in self.edges.values():
             for edge in edges:
-                qp.drawLine(edge.v1.x, edge.v1.y, edge.v2.x, edge.v2.y)
+                painter.drawLine(int(edge.v1.x), int(edge.v1.y), int(edge.v2.x), int(edge.v2.y))
 
-    def _get_point(self, evt):
-        return evt.pos().x(), evt.pos().y()
+    @staticmethod
+    def _get_point(event: Any) -> tuple[int, int]:
+        """Return the position of a mouse event."""
+        return event.pos().x(), event.pos().y()
 
-    def _capture_vertex(self, x, y):
-        vertex = Vertex([x, y])
-        distances = []
-        for v in self.vertices:
-            distances.append(math.sqrt(sum((i1 - i2) ** 2 for i1, i2 in zip(v, vertex))))
-        if distances and (min(distances) < self.point_radius + self.DELTA):
+    def _capture_vertex(self, x: int, y: int) -> int | None:
+        """Return the index of the vertex at a position.
+
+        Args:
+            x: The x coordinate.
+            y: The y coordinate.
+
+        Returns:
+            The index of the nearest vertex within its radius of the position, or None if there is none.
+        """
+        point = Vertex([x, y])
+        distances = [math.sqrt(sum((a - b) ** 2 for a, b in zip(vertex, point))) for vertex in self.vertices]
+        if distances and min(distances) < self.point_radius + self.DELTA:
             captured_vertex_idx, _ = min(enumerate(distances), key=operator.itemgetter(1))
             return captured_vertex_idx
         return None
 
-    def addVertex(self, x, y):
+    def add_vertex(self, x: int, y: int) -> None:
+        """Add a vertex, which gets its own port, address and name.
+
+        Args:
+            x: The x coordinate.
+            y: The y coordinate.
+        """
         new_vertex = Vertex([x, y], False)
         self.vertices.append(new_vertex)
         self.edges[id(new_vertex)] = []
 
-        return
+    def delete_vertex(self, vertex_idx: int) -> None:
+        """Delete a vertex with all its edges and free its port.
 
-    def deleteVertex(self, vertex_idx):
+        Args:
+            vertex_idx: The index of the vertex.
+        """
         vertex = self.vertices[vertex_idx]
-        print(vertex)
-        for vertex_id, edges in self.edges.items():
-            for i, edge in enumerate(edges):
-                print("Incoming edges:")
-                print(edge)
-                if edge.v2 == vertex:
-                    print("Deleting {}".format(edge))
-                    del edges[i]
-        print("Deleting outgoing edges")
+        for vertex_id in self.edges:
+            self.edges[vertex_id] = [edge for edge in self.edges[vertex_id] if edge.v2 is not vertex]
         del self.edges[id(vertex)]
-        print("Deleting vertex")
         del self.vertices[vertex_idx]
         Vertex.free_ports.append(vertex.port)
 
-    def addEdge(self, v1_idx, v2_idx, directed=False):
+    def add_edge(self, v1_idx: int, v2_idx: int, directed: bool = False) -> None:
+        """Add an edge between two vertices, unless it already exists in either direction.
+
+        Args:
+            v1_idx: The index of the first vertex.
+            v2_idx: The index of the second vertex.
+            directed: Whether the edge is directed.
+        """
         v1 = self.vertices[v1_idx]
         v2 = self.vertices[v2_idx]
         new_edge = Edge(v1, v2, directed)
         new_edge_backwards = Edge(v2, v1, directed)
-        if not new_edge in self.edges[id(v1)] and not new_edge_backwards in self.edges[id(v2)]:
+        if new_edge not in self.edges[id(v1)] and new_edge_backwards not in self.edges[id(v2)]:
             self.edges[id(v1)].append(new_edge)
 
-        return
+    def grab_vertex(self, vertex_idx: int) -> None:
+        """Start dragging a vertex; with Ctrl held, add it to or remove it from the dragged vertices instead.
 
-    def grabVertex(self, vertex_idx):
-        modifiers = QApplication.keyboardModifiers()
-        if modifiers == Qt.ControlModifier:
-
-            print('Control+Click')
+        Args:
+            vertex_idx: The index of the vertex.
+        """
+        if QApplication.keyboardModifiers() == Qt.ControlModifier:
             if vertex_idx not in self.draggin_idx:
                 self.draggin_idx.append(vertex_idx)
             else:
                 self.draggin_idx.remove(vertex_idx)
 
-            self.cotrolPressed = True
+            self.control_pressed = True
             self.update()
+
+        elif self.control_pressed:
+            if vertex_idx in self.draggin_idx:
+                self.draggin_idx.remove(vertex_idx)
+            # The clicked vertex must be the last one, as the dragged vertices follow it.
+            self.draggin_idx.append(vertex_idx)
+            self.control_pressed = False
 
         else:
-            if self.cotrolPressed == True:
-                if vertex_idx not in self.draggin_idx:
-                    self.draggin_idx.append(vertex_idx)
-                else:
-                    self.draggin_idx.remove(vertex_idx)
-                    self.draggin_idx.append(
-                        vertex_idx)  # Making sure the pointed vertex is the last in the indices list
-                self.cotrolPressed = False
-            else:
-                self.draggin_idx = [vertex_idx, ]
+            self.draggin_idx = [vertex_idx]
 
-        print("$" * 50)
-        print(self.draggin_idx)
-        return
+    def _select_or_act(self, captured_vertex_idx: int, action: Any) -> None:
+        """Select a vertex, deselect it when clicked again, or act on the selected and the clicked vertex.
 
-    def mousePressEvent(self, evt):
+        Args:
+            captured_vertex_idx: The index of the clicked vertex.
+            action: The function to call with the selected and the clicked vertex index.
+        """
+        if self.selected_vertex_idx is None:
+            self.selected_vertex_idx = captured_vertex_idx
+        elif self.selected_vertex_idx == captured_vertex_idx:
+            self.selected_vertex_idx = None
+        else:
+            action(self.selected_vertex_idx, captured_vertex_idx)
+            self.selected_vertex_idx = None
+        self.update()
+
+    def _print_shortest_paths(self, source_idx: int, _target_idx: int) -> None:
+        """Print the shortest distances and paths from a vertex."""
+        distances, chain = self.dijkstra(source_idx)
+        print("#" * 30, " Dijkstra result ", "#" * 30)
+        print(distances, chain)
+
+    def mousePressEvent(self, event: Any) -> None:  # pylint: disable=invalid-name
+        """Handle a mouse click according to the mode (Qt event handler)."""
+        if event.button() != Qt.LeftButton:
+            return
+
+        x, y = self._get_point(event)
+        captured_vertex_idx = self._capture_vertex(x, y)
 
         if self.mode == MainWindow.MODE_VERTEX:
-
-            if evt.button() == Qt.LeftButton:
-                x, y = self._get_point(evt)
-                captured_vertex_idx = self._capture_vertex(x, y)
-                print(captured_vertex_idx)
-                if not captured_vertex_idx is None:
-                    self.grabVertex(captured_vertex_idx)
-                else:
-                    self.addVertex(x, y)
-                    self.update()
-
-        elif self.mode == MainWindow.MODE_EDGE:
-
-            if evt.button() == Qt.LeftButton and self.draggin_idx == []:
-                x, y = self._get_point(evt)
-                captured_vertex_idx = self._capture_vertex(x, y)
-                if not captured_vertex_idx is None:
-                    if self.selected_vertex_idx is None:
-                        self.selected_vertex_idx = captured_vertex_idx
-                        self.update()
-                    else:
-                        if self.selected_vertex_idx == captured_vertex_idx:  # Same vertex, deselect
-                            self.selected_vertex_idx = None
-                            self.update()
-                        else:
-                            self.addEdge(self.selected_vertex_idx, captured_vertex_idx)
-                            self.selected_vertex_idx = None
-                            self.update()
-
-        elif self.mode == MainWindow.MODE_VERTEX_DEL:
-            if evt.button() == Qt.LeftButton and self.draggin_idx == []:
-                x, y = self._get_point(evt)
-                captured_vertex_idx = self._capture_vertex(x, y)
-
-                if not captured_vertex_idx is None:
-                    self.deleteVertex(captured_vertex_idx)
-
+            if captured_vertex_idx is not None:
+                self.grab_vertex(captured_vertex_idx)
+            else:
+                self.add_vertex(x, y)
                 self.update()
 
-        elif self.mode == MainWindow.MODE_FIND:
-            if evt.button() == Qt.LeftButton and self.draggin_idx == []:
-                x, y = self._get_point(evt)
-                captured_vertex_idx = self._capture_vertex(x, y)
-                if not captured_vertex_idx is None:
-                    if self.selected_vertex_idx is None:
-                        self.selected_vertex_idx = captured_vertex_idx
-                        self.update()
-                    else:
-                        if self.selected_vertex_idx == captured_vertex_idx:  # Same vertex, deselect
-                            self.selected_vertex_idx = None
-                            self.update()
-                        else:
-                            distances, chain = self.dijkstra(self.selected_vertex_idx)
-                            print("#" * 30, " Dijkstra result ", "#" * 30)
-                            print(distances, chain)
-                            self.selected_vertex_idx = None
-                            self.update()
+        elif self.draggin_idx:
+            return  # Edges, deletes and paths are only handled when no vertices are being dragged.
 
-    def mouseMoveEvent(self, evt):
-        if self.draggin_idx != [] and not self.cotrolPressed:
+        elif self.mode == MainWindow.MODE_EDGE:
+            if captured_vertex_idx is not None:
+                self._select_or_act(captured_vertex_idx, self.add_edge)
 
-            print(self.vertices)
-            print(self.edges)
-            print(self.draggin_idx)
-
-            moving_vertices = [self.vertices[i] for i in self.draggin_idx]
-            last_vertex = moving_vertices[-1]
-
-            x, y = self._get_point(evt)
-
-            x_delta = x - last_vertex.x
-            y_delta = y - last_vertex.y
-
-            for vertex in moving_vertices:
-                vertex.x += x_delta
-                vertex.y += y_delta
-
+        elif self.mode == MainWindow.MODE_VERTEX_DEL:
+            if captured_vertex_idx is not None:
+                self.delete_vertex(captured_vertex_idx)
             self.update()
 
-    def mouseReleaseEvent(self, evt):
-        if evt.button() == Qt.LeftButton and self.draggin_idx != [] and not self.cotrolPressed:
+        elif self.mode == MainWindow.MODE_FIND:
+            if captured_vertex_idx is not None:
+                self._select_or_act(captured_vertex_idx, self._print_shortest_paths)
 
-            print('*' * 40)
-            print(self.vertices)
-            print(self.edges)
-            print(self.draggin_idx)
+    def _move_dragged_vertices(self, event: Any) -> None:
+        """Move the dragged vertices so that the last one is at the mouse position."""
+        moving_vertices = [self.vertices[i] for i in self.draggin_idx]
+        last_vertex = moving_vertices[-1]
 
-            moving_vertices = [self.vertices[i] for i in self.draggin_idx]
-            last_vertex = moving_vertices[-1]
+        x, y = self._get_point(event)
+        x_delta = x - last_vertex.x
+        y_delta = y - last_vertex.y
 
-            x, y = self._get_point(evt)
+        for vertex in moving_vertices:
+            vertex.x += x_delta
+            vertex.y += y_delta
 
-            x_delta = x - last_vertex.x
-            y_delta = y - last_vertex.y
+        self.update()
 
-            for vertex in moving_vertices:
-                vertex.x += x_delta
-                vertex.y += y_delta
+    def mouseMoveEvent(self, event: Any) -> None:  # pylint: disable=invalid-name
+        """Drag the grabbed vertices (Qt event handler)."""
+        if self.draggin_idx and not self.control_pressed:
+            self._move_dragged_vertices(event)
 
+    def mouseReleaseEvent(self, event: Any) -> None:  # pylint: disable=invalid-name
+        """Drop the grabbed vertices (Qt event handler)."""
+        if event.button() == Qt.LeftButton and self.draggin_idx and not self.control_pressed:
+            self._move_dragged_vertices(event)
             self.draggin_idx = []
             self.update()
 
-    def dijkstra(self, v1_idx, directed=True):
+    def dijkstra(self, v1_idx: int) -> tuple[dict[int, float], dict[int, int]]:
+        """Compute the shortest distances from a vertex over the edges, with the edge lengths as weights.
 
-        v1 = self.vertices[v1_idx]
+        Args:
+            v1_idx: The index of the source vertex.
 
-        dist = {}
-        prev = {}
-        q = {}
-        visited = set()
+        Returns:
+            The distance and the previous vertex on the shortest path for every vertex, both keyed by id(vertex);
+            the previous vertex is -1 for the source and for unreachable vertices.
+        """
+        source = self.vertices[v1_idx]
 
-        for v in self.vertices:
-            dist[id(v)] = 999999999
-            prev[id(v)] = -1
-            q[id(v)] = v
+        dist = {id(vertex): UNREACHABLE for vertex in self.vertices}
+        prev = {id(vertex): -1 for vertex in self.vertices}
+        visited: set[int] = set()
 
-        print(self.edges)
-        print(v1)
-        print(q)
+        dist[id(source)] = 0
 
-        dist[id(v1)] = 0
+        while len(visited) != len(dist):
+            current = min((vertex_id for vertex_id in dist if vertex_id not in visited), key=dist.get)
+            visited.add(current)
 
-        while len(visited) != len(q):
-
-            print('visited')
-            print(visited)
-
-            temp_dict = {}
-            for k, v in dist.items():
-                if k not in visited:
-                    temp_dict[k] = v
-            i = min(temp_dict, key=temp_dict.get)
-
-            print(i)
-            visited.add(i)
-
-            v = q[i]
-            print('Visiting {0!r}'.format(v))
-
-            for e in self.edges[i]:
-                if id(e.v2) in q and id(e.v2) not in visited:
-                    alt = dist[i] + abs(e)
-                    if alt < dist[id(e.v2)]:
-                        dist[id(e.v2)] = alt
-                        prev[id(e.v2)] = id(i)
-
-            print("*" * 50)
+            for edge in self.edges[current]:
+                neighbour = id(edge.v2)
+                if neighbour in dist and neighbour not in visited:
+                    alternative = dist[current] + abs(edge)
+                    if alternative < dist[neighbour]:
+                        dist[neighbour] = alternative
+                        prev[neighbour] = current
 
         return dist, prev
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     if len(sys.argv) != 3:
-        print(open("failure", "r").read())
+        print(USAGE)
     else:
         app = QApplication(sys.argv)
-        ex = MainWindow()
+        window = MainWindow()
         sys.exit(app.exec_())

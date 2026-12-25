@@ -1,155 +1,186 @@
-import signal
+"""
+Emulation of PyBluez RFCOMM sockets with local TCP sockets, used to simulate a network on one machine.
+"""
+
+from __future__ import annotations
+
 import socket
 import sys
-import time
-from typing import Tuple, Dict, List
+from typing import Any
 
 RFCOMM = 3
 PORT_ANY = 0
+# Length of a mac address in its colon notation, which a connecting socket sends first.
+MAC_ADDRESS_LENGTH = 17
+# How long realistic_send waits for a byte to test whether the connection is still alive.
+ALIVE_TEST_TIMEOUT_SECONDS = 0.25
 
 
 class BluetoothError(IOError):
-    pass
+    """Emulates bluetooth.BluetoothError; the message starts with the error number, e.g. "(104, ...)"."""
 
 
-def setup_simulation(arg):
+def setup_simulation(arg: str) -> None:
+    """Configure the emulated sockets from the SIM command line argument.
+
+    The argument is mac0-name0-port0+mac1-name1-port1+..., where the first device is this node and the others are
+    its neighbours.
+
+    Args:
+        arg: The SIM command line argument.
     """
-    Sets the server port to be used in the simulated Bluetooth socket class as well as all neighboring nodes. This is
-    done based upon arg which contains the Bluetooth, port of this device and all neighboring nodes.
-
-    :param arg: System arguments
-    :return: None
-    """
-    print("Arg: {}".format(arg))
+    # This runs while the modules are imported, before logging is configured, so it prints instead of logging.
+    print(f"Arg: {arg}")
     devices = arg.split("+")
     BluetoothSocket.on = True
     BluetoothSocket.my_mac, _, my_port = devices[0].split("-")
     BluetoothSocket.my_server_port = int(my_port)
 
-    # Set window title
-    print("\33]0;{} at {}\a".format(BluetoothSocket.my_mac, BluetoothSocket.my_server_port), end='')
+    # Set the title of the terminal window.
+    print(f"\33]0;{BluetoothSocket.my_mac} at {BluetoothSocket.my_server_port}\a", end="")
     sys.stdout.flush()
 
-    for i in range(1, len(devices)):
-        neighbor_mac, neighbor_name, neighbor_port = devices[i].split('-')
+    for device in devices[1:]:
+        neighbor_mac, neighbor_name, neighbor_port = device.split("-")
         BluetoothSocket.neighbor_nodes.append({"host": neighbor_mac, "name": neighbor_name, "port": int(neighbor_port)})
 
 
 class BluetoothSocket:
+    """Emulates a Bluetooth socket with a TCP socket.
+
+    Only one server socket per process is supported. It listens on the port given in the SIM argument, and the
+    virtual Bluetooth address of a connecting node is sent as the first message over the connection.
     """
-    Emulates a Bluetooth socket with a TCP socket. Only one instance of a server port is allowed. This server port
-    can listen and accept connections.
-    """
+
     my_server_port = 0
-    my_server_sock = None  # type: BluetoothSocket
-    neighbor_nodes = []  # type: List[Dict[str: any]]
+    my_server_sock: BluetoothSocket | None = None
+    neighbor_nodes: list[dict[str, Any]] = []
     my_mac = ""
     on = False
 
-    def __init__(self, connection_type: int, sock=None):
-        if sock is None:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        else:
-            self.sock = sock
+    def __init__(self, connection_type: int, sock: socket.socket | None = None) -> None:  # pylint: disable=unused-argument
+        """Create the socket.
+
+        Args:
+            connection_type: The Bluetooth protocol; ignored, as only RFCOMM is emulated.
+            sock: An existing TCP socket to wrap, or None to create one.
+        """
+        self.sock = sock if sock is not None else socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
         self.listen = self.sock.listen
-        # The send function from the underlying TCP socket is used instead of the emulated send function as the
-        # simulated function is to slow for the Heartbeat network maintenance algorithm.
+        # The plain TCP send is used instead of realistic_send, which is too slow for the heartbeat algorithm.
         self.send = self.sock.send
         self.close = self.sock.close
         self.fileno = self.sock.fileno
-        self.received = b''
+        self.received = b""
 
     @staticmethod
-    def neighbor_exists(mac: str):
-        """
-        Checks if the Bluetooth address of a node is nearby according to the earlier set neighbors list.
+    def neighbor_exists(mac: str) -> bool:
+        """Check whether a node is a neighbour according to the SIM argument.
 
-        :param mac: Bluetooth address of a node.
-        :return: True if the Bluetooth address corresponds to a neighbor.
-        """
-        for neighbor in BluetoothSocket.neighbor_nodes:
-            if neighbor['host'] == mac:
-                return True
-        return False
+        Args:
+            mac: The Bluetooth address of the node.
 
-    def getsockname(self):
+        Returns:
+            True if the node is a neighbour.
+        """
+        return any(neighbor["host"] == mac for neighbor in BluetoothSocket.neighbor_nodes)
+
+    def getsockname(self) -> tuple[str, int]:
+        """Return the virtual Bluetooth address of this node and the port of the socket."""
         _, port = self.sock.getsockname()
         return self.my_mac, port
 
-    def connect(self, virt_adress: Tuple[str, int]) -> None:
-        """
-        Connects to a node. First of all checks if this node is in the earlier set neighbor list. When something
-        goes wrong a Bluetooth specific error is thrown. After connecting the virtual Bluetooth address is sent
-        to the server which cannot know this in any other way.
+    def connect(self, virtual_address: tuple[str, int]) -> None:
+        """Connect to a neighbour and send it the virtual Bluetooth address of this node.
 
-        :param virt_adress: Virtual Bluetooth address of server node
-        :return: None
+        Args:
+            virtual_address: The virtual Bluetooth address and port of the neighbour.
+
+        Raises:
+            BluetoothError: If the node is not a neighbour or refuses the connection.
         """
-        if not BluetoothSocket.neighbor_exists(virt_adress[0]):
+        if not BluetoothSocket.neighbor_exists(virtual_address[0]):
             raise BluetoothError("(112, 'Host is down')")
         try:
-            self.sock.connect(('localhost', virt_adress[1]))
+            self.sock.connect(("localhost", virtual_address[1]))
         except ConnectionRefusedError:
             raise BluetoothError("(111, 'Connection refused')") from None
         self.sock.send(self.my_mac.encode())
 
-    def bind(self, virt_adress: Tuple[str, int]) -> None:
-        """
-        Binds a TCP socket to the earlier set server port. The Bluetooth address of the chosen interface as well
-        as the port are ignored as other chat processes use the predetermined value for connecting as well.
+    def bind(self, virtual_address: tuple[str, int]) -> None:  # pylint: disable=unused-argument
+        """Bind the TCP socket to the server port from the SIM argument.
 
-        :param virt_adress: Bluetooth address of the interface and port to be used. This is ignored.
-        :return: Noen
+        Args:
+            virtual_address: The Bluetooth address and port to bind to; ignored, as other nodes connect to the port
+                from the SIM argument.
         """
-        self.sock.bind(('localhost', BluetoothSocket.my_server_port))
-        BluetoothSocket.my_server_port = self.sock
+        self.sock.bind(("localhost", BluetoothSocket.my_server_port))
+        BluetoothSocket.my_server_sock = self
 
-    def accept(self) -> Tuple['BluetoothSocket', Tuple[str, int]]:
-        """
-        Accept a connection from a client. Fetches it's virtual Bluetooth address.
-        :return: BluetoothSocket, (virtual Bluetooth address of client, port of client)
+    def accept(self) -> tuple[BluetoothSocket, tuple[str, int]]:
+        """Accept a connection and read the virtual Bluetooth address of the connecting node.
+
+        Returns:
+            The socket of the connection and the virtual Bluetooth address and port of the node.
         """
         client_sock, client_info = self.sock.accept()
-        virtual_mac = client_sock.recv(17).decode()
+        virtual_mac = client_sock.recv(MAC_ADDRESS_LENGTH).decode()
         return BluetoothSocket(PORT_ANY, sock=client_sock), (virtual_mac, client_info[1])
 
     def realistic_send(self, data: bytes, flags: int = 0) -> int:
-        """
-        Sends data across a Bluetooth socket. Bluetooth sockets fail immediatly when the corresponding connection
-        is broken and an attempt is made to send. TCP sockets do something similar only for receival. Therefore
-        one byte is received before sending and when this goes wrong the corresponding Bluetooth error is thrown.
-        This byte is appended to a internal buffer as it might be data for a future recv.
-        """
-        # print("Sending data: {}".format(data))
-        self.sock.settimeout(0.25)
+        """Send data like a Bluetooth socket, which fails immediately when the connection is broken.
 
+        A TCP socket only notices a broken connection when receiving, so one byte is received first. That byte is
+        kept in a buffer for the next recv.
+
+        Args:
+            data: The data to send.
+            flags: The flags for socket.send.
+
+        Returns:
+            The number of bytes sent.
+
+        Raises:
+            BluetoothError: If the connection was reset.
+        """
+        self.sock.settimeout(ALIVE_TEST_TIMEOUT_SECONDS)
         try:
             received = self.sock.recv(1)
         except socket.timeout:
+            received = None
+        finally:
             self.sock.settimeout(None)
-            return self.sock.send(data, flags)
 
-        if len(received) == 0:
-            raise BluetoothError("(104, 'Connection reset by peer')")
-        else:
+        if received is not None:
+            if not received:
+                raise BluetoothError("(104, 'Connection reset by peer')")
             self.received += received
-
-        self.sock.settimeout(None)
 
         return self.sock.send(data, flags)
 
     def recv(self, buflen: int, flags: int = 0) -> bytes:
-        """
-        Receives data from a socket and might append earlier received data by the connection alive test in the
-        send function.
-        """
-        out = self.sock.recv(buflen, flags)
+        """Receive data, preceded by any byte kept by realistic_send.
 
-        if len(out) == 0:
+        Args:
+            buflen: The maximum number of bytes to receive.
+            flags: The flags for socket.recv.
+
+        Returns:
+            The received data.
+
+        Raises:
+            BluetoothError: If the connection was reset.
+        """
+        try:
+            out = self.sock.recv(buflen, flags)
+        except ConnectionResetError:
+            out = b""  # Some platforms report a closed peer as a reset instead of an empty read.
+
+        if not out:
             raise BluetoothError("(104, 'Connection reset by peer')")
 
-        if len(self.received) != 0:
+        if self.received:
             out = self.received + out
-            self.received = b''
+            self.received = b""
         return out

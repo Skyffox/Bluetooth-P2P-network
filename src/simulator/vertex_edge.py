@@ -1,12 +1,15 @@
-# Taken from https://github.com/npanov/simple-qt5-graph-editor
-from array import array
-import reprlib
+"""
+Vertices and edges of the graph editor; every vertex is a simulated chat node with its own port, address and name.
+
+Adapted from https://github.com/npanov/simple-qt5-graph-editor.
+"""
+
 import doctest
-import functools
-import operator
 import math
 import numbers
 import random
+import reprlib
+from array import array
 
 class Vertex:
     """
@@ -55,16 +58,8 @@ class Vertex:
     shortcut_names = 'xy'
 
     def rand_adress(self):
-        # From https://gist.github.com/pklaus/9638536
-        a = "%02x:%02x:%02x:%02x:%02x:%02x" % (
-            random.randint(0, 255),
-            random.randint(0, 255),
-            random.randint(0, 255),
-            random.randint(0, 255),
-            random.randint(0, 255),
-            random.randint(0, 255)
-            )
-        return a.upper()
+        """Return a random MAC address in upper case (after https://gist.github.com/pklaus/9638536)."""
+        return ":".join(f"{random.randint(0, 255):02X}" for _ in range(6))
 
     def __init__(self, components, capture=True):
         self._components = array('d', components)
@@ -79,6 +74,7 @@ class Vertex:
             del Vertex.free_ports[0]
 
     def next_port(self):
+        """Claim the next free RFCOMM port for this vertex."""
         self.port = Vertex.free_ports[0]
         del Vertex.free_ports[0]
 
@@ -90,7 +86,8 @@ class Vertex:
         cls = type(self)
         components = reprlib.repr(self._components)
         components = components[components.find('['):-1]
-        return '{.__name__}({} {})'.format(cls, self.name, components)
+        name = self.__dict__.get("name")
+        return f"{cls.__name__}({components})" if name is None else f"{cls.__name__}({name} {components})"
 
 
     def __str__(self):
@@ -117,11 +114,9 @@ class Vertex:
         cls = type(self)
         if isinstance(index, slice):
             return cls(self._components[index])
-        elif isinstance(index, numbers.Integral):
+        if isinstance(index, numbers.Integral):
             return self._components[index]
-        else:
-            msg = '{.__name__} indices must be integers'
-            raise TypeError(msg.format(cls))
+        raise TypeError(f"{cls.__name__} indices must be integers")
 
 
     def __getattr__(self, name):
@@ -145,7 +140,7 @@ class Vertex:
                 msg = 'Attribute name {} not allowed for class {.__name__}'
                 raise AttributeError(msg.format(name, cls))
         else:
-            super().__setattr__(name, value) # TODO: needs patching + __setitem__
+            super().__setattr__(name, value)
 
 class VertexTautologyError(Exception):
     """Exception raised for attempt to build an edge between two vertices that are the same.
@@ -190,7 +185,7 @@ class Edge:
     >>> v1 == v1_clone
     True
 
-    >>> Edge(v1, v1_clone)
+    >>> Edge(v1, v1_clone)  # doctest: +IGNORE_EXCEPTION_DETAIL
     Traceback (most recent call last):
     ...
     VertexTautologyError: Can't edge same vertex
@@ -214,10 +209,11 @@ class Edge:
         oriented = ''
         if self.oriented:
             oriented = ', oriented=True'
-        return '{.__name__}({}, {}{})'.format(cls, repr(self._v1), repr(self._v2), oriented)
+        return f"{cls.__name__}({self._v1!r}, {self._v2!r}{oriented})"
 
     @property
     def v1(self):
+        """Return the first endpoint of the edge."""
         return self._v1
 
 
@@ -233,6 +229,7 @@ class Edge:
 
     @property
     def v2(self):
+        """Return the second endpoint of the edge."""
         return self._v2
 
 
