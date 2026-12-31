@@ -37,7 +37,6 @@ if SIMULATION:
 else:
     from bluetooth import PORT_ANY, RFCOMM, BluetoothError, BluetoothSocket, advertise_service, find_service
 
-NODES_FILE = "nodes.json"
 # Maximum number of pending connections on the server socket.
 LISTEN_BACKLOG = 1000
 # A node refuses new nodes once it knows this many.
@@ -192,11 +191,6 @@ class BlueNode:
 
         self.status = "idle"
         self.handle_clients()
-
-    def save_nearby_nodes(self) -> None:
-        """Write the nodes in reach to NODES_FILE."""
-        with open(NODES_FILE, "w", encoding="utf-8") as file:
-            json.dump(self.nearby_nodes, file, sort_keys=True, indent=4)
 
     def kill(self) -> None:
         """Close the connections to all clients and the server socket."""

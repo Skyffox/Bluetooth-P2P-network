@@ -9,7 +9,6 @@ venv/
 settings.cfg
 
 # Runtime output of a node
-nodes.json
 data/
 *.log
 
